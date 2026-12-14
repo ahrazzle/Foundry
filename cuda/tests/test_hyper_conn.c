@@ -25,7 +25,10 @@
  * each mutation must fail this test.
  *
  * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
- * at n = N (1, 8, 16, 64 or 256), for a profiler.
+ * at n = N (1, 2, 3, 4, 8, 16, 64 or 256). `--direct N` makes 20 direct Q8_0 mixer calls at
+ * n = N and nothing else, for a profiler. `--dump FILE` writes every output of a fixed set of
+ * calls (Q8_0, BF16, F32; n = 1 to 37) from a fixed seed, so two builds' files compare byte
+ * for byte (a kernel change that must not move a bit).
  */
 
 #include "lib/test.h"
@@ -710,12 +713,12 @@ static double graph_us_per_call(int op, const fc_hc_dims *d, const fc_hc_weights
  * driver's launch cost, not the die. */
 static void time_mixer(int wtype, const char *tname) {
     const hc_shape s = { 2048, 4, 256, wtype, 1 };
-    const int ns[5] = { 1, 8, 16, 64, 256 }, iters = 400;   /* host calls at n = 1 */
+    const int ns[8] = { 1, 2, 3, 4, 8, 16, 64, 256 }, iters = 400;   /* host calls at n = 1 */
     hc_model md;
     model_init(&md, &s);
     const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e *
                           (wtype == HC_GGUF_Q80 ? 34.0 / 32.0 : wtype == HC_GGUF_F32 ? 4.0 : 2.0);
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 8; k++) {
         if (g_timing_only && ns[k] != g_timing_only)
             continue;
         hc_call c;
@@ -745,6 +748,56 @@ static void time_mixer(int wtype, const char *tname) {
     model_free(&md);
 }
 
+/* --dump: the outputs of a fixed list of calls, in order, to f. Inputs come from the fixed
+ * seed, so the file depends only on the kernels and the host launcher. */
+static int dump_calls(FILE *f) {
+    const int wts[3] = { HC_GGUF_Q80, HC_GGUF_BF16, HC_GGUF_F32 };
+    const int ns[9] = { 1, 2, 3, 4, 5, 8, 9, 16, 37 };
+    int rc = 0;
+    for (int w = 0; w < 3; w++) {
+        for (int inject = 1; inject >= 0; inject--) {
+            const hc_shape s = { 2048, 4, 256, wts[w], inject };
+            const size_t hcd = (size_t)s.hc * s.e;
+            hc_model md;
+            model_init(&md, &s);
+            for (int k = 0; k < 9; k++) {
+                for (int with_y = 1; with_y >= 0; with_y--) {
+                    const int n = ns[k];
+                    hc_call c;
+                    call_init(&c, &s, n, with_y);
+                    rc |= call_run(&c, &md);
+                    fwrite(c.Xc, sizeof(float), n * hcd, f);
+                    fwrite(c.xn, sizeof(float), n * hcd, f);
+                    fwrite(c.lo, sizeof(float), (size_t)n * s.lr, f);
+                    fwrite(c.inj, sizeof(float), (size_t)n * s.hc, f);
+                    fwrite(c.m, sizeof(float), (size_t)n * s.e, f);
+                    call_free(&c);
+                }
+            }
+            model_free(&md);
+        }
+    }
+    return rc;
+}
+
+/* --direct: direct Q8_0 mixer calls at n, for a profiler (no graphs, no checks). */
+static int direct_calls(int n) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_Q80, 1 };
+    hc_model md;
+    hc_call c;
+    model_init(&md, &s);
+    call_init(&c, &s, n, 1);
+    const fc_hc_dims d = { s.e, s.hc, s.lr, HC_EPS };
+    const fc_hc_io io = call_io(&c);
+    int rc = 0;
+    for (int i = 0; i < 20 && rc == 0; i++)
+        rc = fc_hc_mix_ctx(g_ctx, &d, &md.w, &io, n);
+    fc_sync_ctx(g_ctx);
+    call_free(&c);
+    model_free(&md);
+    return rc;
+}
+
 static void test_report_timing(void) {
     time_mixer(HC_GGUF_BF16, "bf16");
     time_mixer(HC_GGUF_F32, "f32");
@@ -757,6 +810,21 @@ int main(int argc, char **argv) {
     if (!g_ctx || !fc_hc_available_ctx(g_ctx)) {
         printf("test_hyper_conn: hyper-connection kernels not available on device 0 -- FAIL\n");
         return 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "--dump") == 0) {
+        FILE *f = fopen(argv[2], "wb");
+        const int rc = f ? dump_calls(f) : -1;
+        if (f)
+            fclose(f);
+        printf("test_hyper_conn: dump %s rc %d\n", argv[2], rc);
+        fc_cuda_ctx_free(g_ctx);
+        return rc ? 1 : 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--direct") == 0) {
+        const int rc = direct_calls(atoi(argv[2]));
+        printf("test_hyper_conn: direct rc %d\n", rc);
+        fc_cuda_ctx_free(g_ctx);
+        return rc ? 1 : 0;
     }
     if (argc == 3 && strcmp(argv[1], "--timing") == 0) {
         g_timing_only = atoi(argv[2]);
