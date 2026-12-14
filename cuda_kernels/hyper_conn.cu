@@ -157,17 +157,10 @@ __device__ __forceinline__ float fc_hc_weight(const unsigned char *row, int i) {
 }
 
 /* Chunk c of a row: its 16 bytes (F32 / BF16; the row is 16-byte aligned when the host sets
- * vec), or for Q8_0 its 4 codes in x and the block's fp16 scale in y (lanes layout: R rounds
- * per group, R from the row's length). */
+ * vec), or for Q8_0 its 4 codes in x and the block's fp16 scale in y (lanes rows are read a
+ * group at a time, fc_hc_q8l_group). */
 template <int WT>
-__device__ __forceinline__ uint4 fc_hc_chunk_load(const unsigned char *row, int c, int R = 1) {
-    if (WT == FC_HC_WT_Q8L) {
-        const int j = c % (32 * R), lane = j % 32, u = j / 32;
-        const unsigned char *g = row + (size_t)(c / (32 * R)) * (136 * R);
-        return make_uint4(__ldg((const unsigned *)g + lane * R + u),
-                          __ldg((const unsigned short *)(g + 128 * R) + (lane >> 3) * R + u),
-                          0u, 0u);
-    }
+__device__ __forceinline__ uint4 fc_hc_chunk_load(const unsigned char *row, int c) {
     if (WT == FC_HC_WT_Q80) {
         const int i = c * 4;
         const unsigned short *q = (const unsigned short *)(row + (size_t)(i / FC_HC_Q8_BLOCK) *
@@ -372,6 +365,36 @@ __device__ __forceinline__ void fc_hc_row_partial(const unsigned char *row, cons
     fc_hc_row_tail<WT, NT>(row, v, vstride, tail, cols, nt, d);
 }
 
+/* d[r][t] += chunk c of R rows (w[r]) times chunk c of NT vectors: each vector chunk read
+ * once for all R rows. */
+template <int WT, int R, int NT>
+__device__ __forceinline__ void fc_hc_chunks_fma(const float (*w)[FC_HC_CHUNK(WT)],
+                                                 const float *v, int vstride, int c, int nt,
+                                                 float (*d)[NT]) {
+    #pragma unroll
+    for (int t = 0; t < NT; t++) {
+        if (t < nt) {
+            const float4 *x = (const float4 *)(v + t * vstride + c * FC_HC_CHUNK(WT));
+            #pragma unroll
+            for (int h = 0; h < FC_HC_CHUNK(WT) / 4; h++) {
+                const float4 xv = x[h];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+#if FC_HC_RED == 5
+                    d[r][t] = __fmaf_rn(w[r][4 * h + 1], xv.y, d[r][t]);
+                    d[r][t] = __fmaf_rn(w[r][4 * h], xv.x, d[r][t]);
+#else
+                    d[r][t] = __fmaf_rn(w[r][4 * h], xv.x, d[r][t]);
+                    d[r][t] = __fmaf_rn(w[r][4 * h + 1], xv.y, d[r][t]);
+#endif
+                    d[r][t] = __fmaf_rn(w[r][4 * h + 2], xv.z, d[r][t]);
+                    d[r][t] = __fmaf_rn(w[r][4 * h + 3], xv.w, d[r][t]);
+                }
+            }
+        }
+    }
+}
+
 /* Per-lane partial dots of R weight rows (row[r], r < nr) against NT vectors in shared
  * memory: fc_hc_row_partial's chunks and order for each row, but each vector chunk is read
  * once for all R rows (the K80's shared memory is the bound of the one-row form). */
@@ -381,37 +404,42 @@ __device__ __forceinline__ void fc_hc_rows_partial(const unsigned char *const *r
                                                    int vec, int nt, float (*d)[NT]) {
     const int lane = threadIdx.x & 31;
     int tail = 0;
+    if (WT == FC_HC_WT_Q8L) {
+        /* group by group (one code and one scale load per row), the same chunk order */
+        const int q8r = fc_hc_q8l_rounds(cols), ng = cols / (128 * q8r);
+        for (int g = 0; g < ng; g++) {
+            uint4 q[R];
+            uint2 sc[R];
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                q[r] = make_uint4(0u, 0u, 0u, 0u);
+                sc[r] = make_uint2(0u, 0u);
+                if (r < nr)
+                    fc_hc_q8l_group(row[r] + (size_t)g * (136 * q8r), q8r, &q[r], &sc[r]);
+            }
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                if (u < q8r) {
+                    float w[R][FC_HC_CHUNK(WT)];
+                    #pragma unroll
+                    for (int r = 0; r < R; r++)
+                        fc_hc_chunk_unpack<WT>(fc_hc_q8l_chunk(q[r], sc[r], u), w[r]);
+                    fc_hc_chunks_fma<WT, R, NT>(w, v, vstride, g * 32 * q8r + 32 * u + lane, nt,
+                                                d);
+                }
+            }
+        }
+        return;
+    }
     if (vec) {
         const int nc = cols / FC_HC_CHUNK(WT);
-        const int q8r = WT == FC_HC_WT_Q8L ? fc_hc_q8l_rounds(cols) : 1;
         for (int c = lane; c < nc; c += 32) {
             float w[R][FC_HC_CHUNK(WT)];
             #pragma unroll
             for (int r = 0; r < R; r++)
-                fc_hc_chunk_unpack<WT>(r < nr ? fc_hc_chunk_load<WT>(row[r], c, q8r)
+                fc_hc_chunk_unpack<WT>(r < nr ? fc_hc_chunk_load<WT>(row[r], c)
                                               : make_uint4(0u, 0u, 0u, 0u), w[r]);
-            #pragma unroll
-            for (int t = 0; t < NT; t++) {
-                if (t < nt) {
-                    const float4 *x = (const float4 *)(v + t * vstride + c * FC_HC_CHUNK(WT));
-                    #pragma unroll
-                    for (int h = 0; h < FC_HC_CHUNK(WT) / 4; h++) {
-                        const float4 xv = x[h];
-                        #pragma unroll
-                        for (int r = 0; r < R; r++) {
-#if FC_HC_RED == 5
-                            d[r][t] = __fmaf_rn(w[r][4 * h + 1], xv.y, d[r][t]);
-                            d[r][t] = __fmaf_rn(w[r][4 * h], xv.x, d[r][t]);
-#else
-                            d[r][t] = __fmaf_rn(w[r][4 * h], xv.x, d[r][t]);
-                            d[r][t] = __fmaf_rn(w[r][4 * h + 1], xv.y, d[r][t]);
-#endif
-                            d[r][t] = __fmaf_rn(w[r][4 * h + 2], xv.z, d[r][t]);
-                            d[r][t] = __fmaf_rn(w[r][4 * h + 3], xv.w, d[r][t]);
-                        }
-                    }
-                }
-            }
+            fc_hc_chunks_fma<WT, R, NT>(w, v, vstride, c, nt, d);
         }
         tail = nc * FC_HC_CHUNK(WT);
     }

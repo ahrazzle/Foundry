@@ -2,9 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
  * test_hc_q8l_pack.c — fc_hc_q8l_pack (host only, no device): the lanes layout read back the
- * way hyper_conn.cu reads it (fc_hc_q8l_group's loads per lane and round, and
- * fc_hc_chunk_load's single-chunk form) must give every chunk the 4 codes and the fp16 scale
- * that chunk has in the GGUF Q8_0 row. Rows of 4, 2 and 1 rounds per group, stride padding kept.
+ * way hyper_conn.cu reads it (fc_hc_q8l_group's loads per lane and round) must give every
+ * chunk the 4 codes and the fp16 scale that chunk has in the GGUF Q8_0 row. Rows of 4, 2 and 1 rounds per group, stride padding kept.
  *
  * Build + run: make test-hc-q8l-pack (any machine).
  */
@@ -43,11 +42,7 @@ static int check(size_t rows, size_t cols, size_t stride) {
             const uint8_t *gp = lr + g * 136 * R;
             const uint32_t got_codes = rd32(gp + 4 * R * lane + 4 * u);
             const uint16_t got_d = rd16(gp + 128 * R + 2 * R * (lane >> 3) + 2 * u);
-            /* fc_hc_chunk_load<Q8L> */
-            const uint32_t one_codes = rd32(gp + 4 * (lane * R + u));
-            const uint16_t one_d = rd16(gp + 128 * R + 2 * ((lane >> 3) * R + u));
-            bad += got_codes != want_codes || got_d != want_d || one_codes != want_codes ||
-                   one_d != want_d;
+            bad += got_codes != want_codes || got_d != want_d;
         }
     }
     printf("    rows %zu cols %-5zu stride %-5zu rounds %zu: %s\n", rows, cols, stride, R,
