@@ -81,12 +81,11 @@
 #define FC_HC_INFLIGHT 4
 #endif
 /* fc_hc_up_mix_*: a column's U chunks are all loaded up front when a row has at most this
- * many per lane (BF16 rank 256: 1; Q8_0 / F32 rank 256: 2). */
-#define FC_HC_UP_PRE 2
-/* ... in tiles of at most this many tokens (the preloaded chunks cost registers per tile). */
-#ifndef FC_HC_UP_PRE_NT
-#define FC_HC_UP_PRE_NT 8
-#endif
+ * many per lane (rank 256: BF16 1; Q8_0, lanes, F32 2), in tiles of at most
+ * FC_HC_UP_PRE_NT tokens. Measured at n = 3 / 4: Q8_0 tiles are faster without it
+ * (232 / 251 vs 240 / 262 us), lanes tiles with it (216 / 236 vs 226 / 242 us). */
+#define FC_HC_UP_PRE(WT) ((WT) == FC_HC_WT_BF16 ? 1 : 2)
+#define FC_HC_UP_PRE_NT(WT) ((WT) == FC_HC_WT_Q80 || (WT) == FC_HC_WT_F32 ? 1 : 8)
 /* Norm register path: elements per thread per stream (n_embd <= this * threads). */
 #define FC_HC_NORM_PT 8
 
@@ -800,7 +799,7 @@ __device__ __forceinline__ void fc_hc_up_mix_t_body(const float *lo, const float
 
 /* Launch 2. grid (column blocks, token tiles of NT); one warp per output column i. Shared:
  * NT * lr floats. A column's Xn values, and its U chunks when every lane has at most
- * FC_HC_UP_PRE per row (rank <= 256; lanes layout: one group per row), are loaded before lo
+ * FC_HC_UP_PRE(WT) per row (rank <= 256; lanes layout: one group per row), are loaded before lo
  * is staged, so the warp waits on one memory round instead of 2 * hc + 2. A lane sums its
  * chunks in fc_hc_row_partial's order (lane, lane + 32, then the tail) either way. */
 template <int WT, int NT>
@@ -813,10 +812,10 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
     const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), col = i < e;
     const int lane = threadIdx.x & 31, nc = lr / FC_HC_CHUNK(WT);
     const int q8r = WT == FC_HC_WT_Q8L ? fc_hc_q8l_rounds(lr) : 1;
-    const int one = NT <= FC_HC_UP_PRE_NT &&
-                    (WT == FC_HC_WT_Q8L ? nc == 32 * q8r && q8r <= FC_HC_UP_PRE
-                                        : vec && nc <= 32 * FC_HC_UP_PRE);
-    uint4 wb[FC_HC_MAX_STREAMS][FC_HC_UP_PRE];
+    const int one = NT <= FC_HC_UP_PRE_NT(WT) &&
+                    (WT == FC_HC_WT_Q8L ? nc == 32 * q8r && q8r <= FC_HC_UP_PRE(WT)
+                                        : vec && nc <= 32 * FC_HC_UP_PRE(WT));
+    uint4 wb[FC_HC_MAX_STREAMS][FC_HC_UP_PRE(WT)];
     float xv[FC_HC_MAX_STREAMS][NT];
     #pragma unroll
     for (int s = 0; s < FC_HC_MAX_STREAMS; s++) {
@@ -826,7 +825,7 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
         if (WT == FC_HC_WT_Q8L && one && col && s < hc)
             fc_hc_q8l_group(row, q8r, &q, &sc);
         #pragma unroll
-        for (int u = 0; u < FC_HC_UP_PRE; u++) {
+        for (int u = 0; u < FC_HC_UP_PRE(WT); u++) {
             wb[s][u] = make_uint4(0u, 0u, 0u, 0u);
             if (WT == FC_HC_WT_Q8L)
                 wb[s][u] = fc_hc_q8l_chunk(q, sc, u);
@@ -855,7 +854,7 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
         if (one) {
             /* fc_hc_row_partial's order for nc <= 64: chunks lane, lane + 32, then the tail */
             #pragma unroll
-            for (int u = 0; u < FC_HC_UP_PRE; u++) {
+            for (int u = 0; u < FC_HC_UP_PRE(WT); u++) {
                 if (lane + 32 * u < nc) {
                     float w[FC_HC_CHUNK(WT)];
                     fc_hc_chunk_unpack<WT>(wb[s][u], w);
