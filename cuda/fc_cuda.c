@@ -8474,10 +8474,17 @@ static int fc_hc_large_batch(int n)
 }
 
 /* Largest batch whose launch 1 stays fused (each token's row blocks read the weights again):
- * measured per launch, Q8_0 n = 2 109 vs norm + nx 118 us, lanes n = 3 122 vs 127 us. */
+ * Q8_0 and lanes n = 2 (mixer 219 -> 200, 197 -> 152 us); at n = 3 the tiled launch wins. */
 static int fc_hc_fused_max(int wt)
 {
-    return wt == 3 ? 3 : wt == 2 ? 2 : 1;
+    return wt >= 2 ? 2 : 1;
+}
+
+/* Smallest batch that takes the 4-token U tile: Q8_0 n = 3 276 -> 242 us; BF16 n = 3 is
+ * faster with 1-token tiles (214 vs 221 us). */
+static int fc_hc_tile_min(int wt)
+{
+    return wt >= 2 ? 3 : FC_HC_TILE_TOKENS;
 }
 
 static CUdeviceptr fc_hc_ptr(const fc_buffer *b)
@@ -8614,9 +8621,7 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
                                 FC_HC_MAX_STREAMS) * sizeof(float);
     const int big = fc_hc_large_batch(n);
-    /* the 4-token U tile from n = 3: each U row read once per tile (measured per launch, Q8_0
-     * n = 3 132 -> 111 us; at n = 2 the 1-token tile is faster, 90 vs 100 us) */
-    const int tile = big ? FC_HC_UP_TILE : n >= 3 ? FC_HC_TILE_TOKENS : 1;
+    const int tile = big ? FC_HC_UP_TILE : n >= fc_hc_tile_min(wt) ? FC_HC_TILE_TOKENS : 1;
     const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
     if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
         (wt == 2 && !fc_hc_q80_available_ctx(ctx)) ||

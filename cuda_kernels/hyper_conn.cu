@@ -83,6 +83,10 @@
 /* fc_hc_up_mix_*: a column's U chunks are all loaded up front when a row has at most this
  * many per lane (BF16 rank 256: 1; Q8_0 / F32 rank 256: 2). */
 #define FC_HC_UP_PRE 2
+/* ... in tiles of at most this many tokens (the preloaded chunks cost registers per tile). */
+#ifndef FC_HC_UP_PRE_NT
+#define FC_HC_UP_PRE_NT 8
+#endif
 /* Norm register path: elements per thread per stream (n_embd <= this * threads). */
 #define FC_HC_NORM_PT 8
 
@@ -809,8 +813,9 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
     const int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), col = i < e;
     const int lane = threadIdx.x & 31, nc = lr / FC_HC_CHUNK(WT);
     const int q8r = WT == FC_HC_WT_Q8L ? fc_hc_q8l_rounds(lr) : 1;
-    const int one = WT == FC_HC_WT_Q8L ? nc == 32 * q8r && q8r <= FC_HC_UP_PRE
-                                       : vec && nc <= 32 * FC_HC_UP_PRE;
+    const int one = NT <= FC_HC_UP_PRE_NT &&
+                    (WT == FC_HC_WT_Q8L ? nc == 32 * q8r && q8r <= FC_HC_UP_PRE
+                                        : vec && nc <= 32 * FC_HC_UP_PRE);
     uint4 wb[FC_HC_MAX_STREAMS][FC_HC_UP_PRE];
     float xv[FC_HC_MAX_STREAMS][NT];
     #pragma unroll
