@@ -1848,11 +1848,15 @@ typedef struct {
     float eps;
 } fc_hc_dims;
 
-/** One mixer's weights, GGUF rows as stored (not repacked). wtype is the GGUF type id of
- * down, inject and up: 30 (BF16), 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the
- * F32 widening; needs fc_hc_q80_available_ctx). The merged [D ; J] tensor is passed as two
+/** One mixer's weights, GGUF rows. wtype is the GGUF type id of down, inject and up: 30 (BF16),
+ * 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the F32 widening; needs
+ * fc_hc_q80_available_ctx), or FC_HC_WTYPE_Q8_0_LANES (Q8_0 rows through fc_hc_q8l_pack: the
+ * same bits as Q8_0, fewer load instructions; needs fc_hc_q8l_available_ctx, rows a multiple
+ * of 128 weights, strides and buffers aligned to 4 R bytes: 16 for rows of a multiple of 512
+ * weights, 8 for 256, 4 for 128). The merged [D ; J] tensor is passed as two
  * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
  * rest. Strides are bytes per row. */
+#define FC_HC_WTYPE_Q8_0_LANES 0x10008
 typedef struct {
     fc_buffer *gamma;   /* [hc * n_embd] f32 */
     fc_buffer *down;    /* [low_rank][hc * n_embd] */
@@ -1889,6 +1893,26 @@ int fc_hc_available_ctx(fc_cuda_ctx *ctx);
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * Are the Q8_0 lanes-layout variants loaded too (absent from a PTX older than them)?
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int fc_hc_q8l_available_ctx(fc_cuda_ctx *ctx);
+
+/**
+ * GGUF Q8_0 rows to the lanes layout the FC_HC_WTYPE_Q8_0_LANES kernels read (host, no device):
+ * inside each group of 4R blocks (R = 4 for rows of a multiple of 512 weights, 2 for 256, 1 for
+ * 128) lane l's codes of chunks l, l + 32, ... and their scales become consecutive. Same bytes,
+ * same size; bytes past the row's blocks (stride padding) are copied as they are.
+ *
+ * @param stride  bytes per row, in src and dst (>= cols / 32 * 34)
+ * @return 0, or -1 on cols not a multiple of 128, a short stride or src == dst
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+int fc_hc_q8l_pack(const void *src, void *dst, size_t rows, size_t cols, size_t stride);
 
 /**
  * One gated mixer over n tokens on ctx's stream, optionally preceded by the previous block's

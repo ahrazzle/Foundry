@@ -16,7 +16,8 @@
  * census must show 2 launches per one-token mixer (combine fused), 3 per batched mixer and
  * 1 per standalone combine. A Q8_0 mixer must give exactly the bits of the same weights
  * widened to F32 (what a loader without the Q8_0 kernels uploads), decode and batched (partial
- * token tiles and a full prefill chunk included). Batches of FC_HC_BATCH_MIN_N tokens or more
+ * token tiles and a full prefill chunk included), and the lanes layout (fc_hc_q8l_pack) exactly
+ * the bits of GGUF Q8_0, on every path and at 4, 2 and 1 rounds per group. Batches of FC_HC_BATCH_MIN_N tokens or more
  * (default 16) take the large-batch kernels: the "large batch" and "chunk" cases check their
  * bits against one-token calls; run the suite again with FC_HC_BATCH_MIN_N=2 to put every
  * batch through them, and with FC_HC_BATCH_MIN_N=0 for none.
@@ -25,7 +26,10 @@
  * each mutation must fail this test.
  *
  * Build: make USE_CUDA=1 test-hyper-conn. `test_hyper_conn --timing N` runs only the timing
- * at n = N (1, 8, 16, 64 or 256), for a profiler.
+ * at n = N (1, 2, 3, 4, 8, 16, 64 or 256). `--direct N` makes 20 direct Q8_0 mixer calls at
+ * n = N and nothing else, for a profiler. `--dump FILE` writes every output of a fixed set of
+ * calls (Q8_0, BF16, F32; n = 1 to 37) from a fixed seed, so two builds' files compare byte
+ * for byte (a kernel change that must not move a bit).
  */
 
 #include "lib/test.h"
@@ -42,6 +46,7 @@
 #define HC_GGUF_F32 0
 #define HC_GGUF_BF16 30
 #define HC_GGUF_Q80 8
+#define HC_Q8L FC_HC_WTYPE_Q8_0_LANES
 #define HC_FAIL 1e30f   /* finite: the build uses -ffast-math */
 
 static fc_cuda_ctx *g_ctx;
@@ -146,9 +151,24 @@ static void fill_rows(float *v, size_t count, float scale, int wtype) {
     }
 }
 
+static int is_q8(int wtype) { return wtype == HC_GGUF_Q80 || wtype == HC_Q8L; }
+
 /* Bytes of a row of cols weights of wtype. */
 static size_t row_bytes(int wtype, size_t cols) {
-    return wtype == HC_GGUF_Q80 ? cols / 32 * 34 : cols * (wtype == HC_GGUF_F32 ? 4 : 2);
+    return is_q8(wtype) ? cols / 32 * 34 : cols * (wtype == HC_GGUF_F32 ? 4 : 2);
+}
+
+/* GGUF Q8_0 rows (q, in place) to the lanes layout. */
+static void q8l_pack_rows(uint8_t *q, size_t rows, size_t cols) {
+    const size_t stride = cols / 32 * 34;
+    uint8_t *t = malloc(rows * stride);
+    if (!t || fc_hc_q8l_pack(q, t, rows, cols, stride) != 0) {
+        printf("    fc_hc_q8l_pack refused\n");
+        free(t);
+        return;
+    }
+    memcpy(q, t, rows * stride);
+    free(t);
 }
 
 static void model_upload(hc_model *md) {
@@ -156,7 +176,7 @@ static void model_upload(hc_model *md) {
     const size_t hcd = (size_t)s->hc * s->e, rows = (size_t)s->lr + (s->inject ? s->hc : 0);
     const size_t ds = row_bytes(s->wtype, hcd), us = row_bytes(s->wtype, (size_t)s->lr);
     md->d_gamma = fc_buffer_from_ptr_ctx(g_ctx, md->gamma, hcd * sizeof(float));
-    if (s->wtype == HC_GGUF_Q80) {
+    if (is_q8(s->wtype)) {
         md->d_dj = fc_buffer_from_ptr_ctx(g_ctx, md->dj_q, rows * ds);
         md->d_up = fc_buffer_from_ptr_ctx(g_ctx, md->up_q, hcd * us);
     } else {
@@ -179,11 +199,15 @@ static void model_init(hc_model *md, const hc_shape *s) {
         md->gamma[i] = 1.0f + 0.5f * rnd();
     fill_rows(md->dj, rows * hcd, 2.0f / sqrtf((float)hcd), s->wtype);
     fill_rows(md->up, hcd * s->lr, 3.0f / sqrtf((float)s->lr), s->wtype);
-    if (s->wtype == HC_GGUF_Q80) {
+    if (is_q8(s->wtype)) {
         md->dj_q = malloc(rows * hcd / 32 * 34);
         md->up_q = malloc(hcd * s->lr / 32 * 34);
         q8_quantize(md->dj, rows * hcd, md->dj_q);
         q8_quantize(md->up, hcd * s->lr, md->up_q);
+        if (s->wtype == HC_Q8L) {
+            q8l_pack_rows(md->dj_q, rows, hcd);
+            q8l_pack_rows(md->up_q, hcd, (size_t)s->lr);
+        }
     }
     model_upload(md);
 }
@@ -201,6 +225,29 @@ static void model_widen(const hc_model *src, hc_model *md) {
     memcpy(md->gamma, src->gamma, hcd * sizeof(float));
     memcpy(md->dj, src->dj, rows * hcd * sizeof(float));
     memcpy(md->up, src->up, hcd * s->lr * sizeof(float));
+    model_upload(md);
+}
+
+/* The same GGUF Q8_0 weights (src) in the lanes layout. */
+static void model_lanes(const hc_model *src, hc_model *md) {
+    const hc_shape *s = &src->sh;
+    const size_t hcd = (size_t)s->hc * s->e, rows = (size_t)s->lr + (s->inject ? s->hc : 0);
+    const size_t dq = rows * hcd / 32 * 34, uq = hcd * s->lr / 32 * 34;
+    memset(md, 0, sizeof(*md));
+    md->sh = *s;
+    md->sh.wtype = HC_Q8L;
+    md->gamma = malloc(hcd * sizeof(float));
+    md->dj = malloc(rows * hcd * sizeof(float));
+    md->up = malloc(hcd * s->lr * sizeof(float));
+    md->dj_q = malloc(dq);
+    md->up_q = malloc(uq);
+    memcpy(md->gamma, src->gamma, hcd * sizeof(float));
+    memcpy(md->dj, src->dj, rows * hcd * sizeof(float));
+    memcpy(md->up, src->up, hcd * s->lr * sizeof(float));
+    memcpy(md->dj_q, src->dj_q, dq);
+    memcpy(md->up_q, src->up_q, uq);
+    q8l_pack_rows(md->dj_q, rows, hcd);
+    q8l_pack_rows(md->up_q, hcd, (size_t)s->lr);
     model_upload(md);
 }
 
@@ -464,6 +511,65 @@ static int q80_matches_f32(const hc_shape *s, int n, int with_y, const char *nam
     return same;
 }
 
+/* Lanes layout against GGUF Q8_0 on the same weights and inputs: every output bit for bit. */
+static int q8l_matches_q80(const hc_shape *s, int n, int with_y, const char *name) {
+    hc_model mq, ml;
+    hc_call c;
+    model_init(&mq, s);
+    model_lanes(&mq, &ml);
+    call_init(&c, s, n, with_y);
+    const size_t hcd = (size_t)s->hc * s->e;
+    float *keep[5] = { malloc(n * hcd * 4), malloc((size_t)n * s->e * 4), malloc(n * hcd * 4),
+                       malloc((size_t)n * s->lr * 4), malloc((size_t)n * s->hc * 4) };
+    int same = call_run(&c, &mq) == 0;
+    memcpy(keep[0], c.Xc, n * hcd * 4);
+    memcpy(keep[1], c.m, (size_t)n * s->e * 4);
+    memcpy(keep[2], c.xn, n * hcd * 4);
+    memcpy(keep[3], c.lo, (size_t)n * s->lr * 4);
+    memcpy(keep[4], c.inj, (size_t)n * s->hc * 4);
+    same = same && call_run(&c, &ml) == 0 && !memcmp(keep[0], c.Xc, n * hcd * 4) &&
+           !memcmp(keep[1], c.m, (size_t)n * s->e * 4) && !memcmp(keep[2], c.xn, n * hcd * 4) &&
+           !memcmp(keep[3], c.lo, (size_t)n * s->lr * 4) &&
+           !memcmp(keep[4], c.inj, (size_t)n * s->hc * 4);
+    printf("    %-28s n=%-3d Q8_0 lanes vs Q8_0: %s\n", name, n,
+           same ? "bit-identical" : "DIFFERENT");
+    for (int k = 0; k < 5; k++)
+        free(keep[k]);
+    call_free(&c);
+    model_free(&mq);
+    model_free(&ml);
+    return same;
+}
+
+static void test_qwen4_q8l(void) {
+    if (!fc_hc_q8l_available_ctx(g_ctx)) {
+        printf("    Q8_0 lanes HC kernels not in this PTX -- FAIL\n");
+        ASSERT_TRUE(0);
+        return;
+    }
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_Q80, 1 }, h = { 2048, 4, 256, HC_GGUF_Q80, 0 };
+    const hc_shape r2 = { 64, 4, 256, HC_GGUF_Q80, 1 };    /* hc * e 256: 2 rounds per group */
+    const hc_shape r1 = { 96, 4, 128, HC_GGUF_Q80, 1 };    /* 384 and 128: 1 round */
+    const int ns[8] = { 1, 2, 3, 4, 5, 9, 16, 37 };
+    for (int k = 0; k < 8; k++) {
+        ASSERT_TRUE(q8l_matches_q80(&s, ns[k], 1, "qwen4 q8l = q80"));
+        ASSERT_TRUE(q8l_matches_q80(&h, ns[k], 0, "qwen4 q8l = q80, head"));
+    }
+    ASSERT_TRUE(q8l_matches_q80(&s, 256, 1, "qwen4 q8l = q80, chunk"));
+    ASSERT_TRUE(q8l_matches_q80(&r2, 1, 1, "q8l = q80, 2 rounds"));
+    ASSERT_TRUE(q8l_matches_q80(&r2, 7, 1, "q8l = q80, 2 rounds"));
+    ASSERT_TRUE(q8l_matches_q80(&r1, 1, 1, "q8l = q80, 1 round"));
+    ASSERT_TRUE(q8l_matches_q80(&r1, 6, 0, "q8l = q80, 1 round"));
+    const hc_shape l = { 2048, 4, 256, HC_Q8L, 1 };
+    ASSERT_TRUE(run_case(&l, 1, 1, 0, "qwen4 q8l combine+mix") <= HC_TOL);
+    ASSERT_TRUE(run_case(&l, 7, 1, 1, "qwen4 q8l batch") <= HC_TOL);
+    uint8_t a[272] = { 0 }, b[272];
+    ASSERT_INT_EQ(fc_hc_q8l_pack(a, b, 1, 96, 272), -1);    /* not whole groups of 128 */
+    ASSERT_INT_EQ(fc_hc_q8l_pack(a, b, 1, 256, 200), -1);   /* stride shorter than a row */
+    ASSERT_INT_EQ(fc_hc_q8l_pack(a, a, 1, 256, 272), -1);   /* in place */
+    ASSERT_INT_EQ(fc_hc_q8l_pack(a, b, 1, 256, 272), 0);
+}
+
 static void test_qwen4_q80(void) {
     if (!fc_hc_q80_available_ctx(g_ctx)) {
         printf("    Q8_0 HC kernels not in this PTX -- FAIL\n");
@@ -650,6 +756,10 @@ static void test_refusals(void) {
     w.up_stride = 34;
     ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
     w = md.w;
+    w.wtype = HC_Q8L;                              /* lanes layout: rows not whole groups */
+    w.down_stride = w.up_stride = 34 * 8;
+    ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
+    w = md.w;
     io.X_out = io.X;                               /* aliasing */
     ASSERT_INT_EQ(fc_hc_mix_ctx(g_ctx, &d, &w, &io, 1), -1);
     io = call_io(&c);
@@ -710,12 +820,12 @@ static double graph_us_per_call(int op, const fc_hc_dims *d, const fc_hc_weights
  * driver's launch cost, not the die. */
 static void time_mixer(int wtype, const char *tname) {
     const hc_shape s = { 2048, 4, 256, wtype, 1 };
-    const int ns[5] = { 1, 8, 16, 64, 256 }, iters = 400;   /* host calls at n = 1 */
+    const int ns[8] = { 1, 2, 3, 4, 8, 16, 64, 256 }, iters = 400;   /* host calls at n = 1 */
     hc_model md;
     model_init(&md, &s);
     const double wbytes = (double)(2 * s.lr + s.hc) * s.hc * s.e *
-                          (wtype == HC_GGUF_Q80 ? 34.0 / 32.0 : wtype == HC_GGUF_F32 ? 4.0 : 2.0);
-    for (int k = 0; k < 5; k++) {
+                          (is_q8(wtype) ? 34.0 / 32.0 : wtype == HC_GGUF_F32 ? 4.0 : 2.0);
+    for (int k = 0; k < 8; k++) {
         if (g_timing_only && ns[k] != g_timing_only)
             continue;
         hc_call c;
@@ -745,11 +855,63 @@ static void time_mixer(int wtype, const char *tname) {
     model_free(&md);
 }
 
+/* --dump: the outputs of a fixed list of calls, in order, to f. Inputs come from the fixed
+ * seed, so the file depends only on the kernels and the host launcher. */
+static int dump_calls(FILE *f) {
+    const int wts[3] = { HC_GGUF_Q80, HC_GGUF_BF16, HC_GGUF_F32 };
+    const int ns[9] = { 1, 2, 3, 4, 5, 8, 9, 16, 37 };
+    int rc = 0;
+    for (int w = 0; w < 3; w++) {
+        for (int inject = 1; inject >= 0; inject--) {
+            const hc_shape s = { 2048, 4, 256, wts[w], inject };
+            const size_t hcd = (size_t)s.hc * s.e;
+            hc_model md;
+            model_init(&md, &s);
+            for (int k = 0; k < 9; k++) {
+                for (int with_y = 1; with_y >= 0; with_y--) {
+                    const int n = ns[k];
+                    hc_call c;
+                    call_init(&c, &s, n, with_y);
+                    rc |= call_run(&c, &md);
+                    fwrite(c.Xc, sizeof(float), n * hcd, f);
+                    fwrite(c.xn, sizeof(float), n * hcd, f);
+                    fwrite(c.lo, sizeof(float), (size_t)n * s.lr, f);
+                    fwrite(c.inj, sizeof(float), (size_t)n * s.hc, f);
+                    fwrite(c.m, sizeof(float), (size_t)n * s.e, f);
+                    call_free(&c);
+                }
+            }
+            model_free(&md);
+        }
+    }
+    return rc;
+}
+
+/* --direct: direct Q8_0 mixer calls at n, for a profiler (no graphs, no checks). */
+static int direct_calls(int n) {
+    const hc_shape s = { 2048, 4, 256, HC_GGUF_Q80, 1 };
+    hc_model md;
+    hc_call c;
+    model_init(&md, &s);
+    call_init(&c, &s, n, 1);
+    const fc_hc_dims d = { s.e, s.hc, s.lr, HC_EPS };
+    const fc_hc_io io = call_io(&c);
+    int rc = 0;
+    for (int i = 0; i < 20 && rc == 0; i++)
+        rc = fc_hc_mix_ctx(g_ctx, &d, &md.w, &io, n);
+    fc_sync_ctx(g_ctx);
+    call_free(&c);
+    model_free(&md);
+    return rc;
+}
+
 static void test_report_timing(void) {
     time_mixer(HC_GGUF_BF16, "bf16");
     time_mixer(HC_GGUF_F32, "f32");
     if (fc_hc_q80_available_ctx(g_ctx))
         time_mixer(HC_GGUF_Q80, "q80");
+    if (fc_hc_q8l_available_ctx(g_ctx))
+        time_mixer(HC_Q8L, "q8l");
 }
 
 int main(int argc, char **argv) {
@@ -757,6 +919,21 @@ int main(int argc, char **argv) {
     if (!g_ctx || !fc_hc_available_ctx(g_ctx)) {
         printf("test_hyper_conn: hyper-connection kernels not available on device 0 -- FAIL\n");
         return 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "--dump") == 0) {
+        FILE *f = fopen(argv[2], "wb");
+        const int rc = f ? dump_calls(f) : -1;
+        if (f)
+            fclose(f);
+        printf("test_hyper_conn: dump %s rc %d\n", argv[2], rc);
+        fc_cuda_ctx_free(g_ctx);
+        return rc ? 1 : 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--direct") == 0) {
+        const int rc = direct_calls(atoi(argv[2]));
+        printf("test_hyper_conn: direct rc %d\n", rc);
+        fc_cuda_ctx_free(g_ctx);
+        return rc ? 1 : 0;
     }
     if (argc == 3 && strcmp(argv[1], "--timing") == 0) {
         g_timing_only = atoi(argv[2]);
@@ -772,6 +949,7 @@ int main(int argc, char **argv) {
     RUN_TEST(qwen4_head_mixer);
     RUN_TEST(qwen4_f32);
     RUN_TEST(qwen4_q80);
+    RUN_TEST(qwen4_q8l);
     RUN_TEST(tiny_model_shape);
     RUN_TEST(standalone_combine);
     RUN_TEST(launch_count);
