@@ -770,6 +770,13 @@ test-hyper-conn: cuda/tests/test_hyper_conn
 cuda/tests/test_hyper_conn: cuda/tests/test_hyper_conn.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hyper_conn.c cuda/fc_cuda.c -lm -ldl
 
+# The HC Q8_0 lanes layout (fc_hc_q8l_pack) read back as the kernels read it (host only, no device).
+test-hc-q8l-pack: cuda/tests/test_hc_q8l_pack
+	./cuda/tests/test_hc_q8l_pack
+
+cuda/tests/test_hc_q8l_pack: cuda/tests/test_hc_q8l_pack.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
+	$(CC) $(CFLAGS) -o $@ cuda/tests/test_hc_q8l_pack.c cuda/fc_cuda.c -lm -ldl
+
 # The micro-bench / bit-exact verifier the parity method above is taken from.
 cuda/tests/bench_matvec: cuda/tests/bench_matvec.c cuda/fc_cuda.c cuda/fc_cuda.h cuda/fc_cuda_ptx.h
 	$(CC) $(CFLAGS) -o $@ cuda/tests/bench_matvec.c cuda/fc_cuda.c -lm -ldl
@@ -803,6 +810,8 @@ test-moe-expert-quants:
 test-kvq4-scale:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 test-hyper-conn:
+	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
+test-hc-q8l-pack:
 	@echo "CUDA disabled. Build with USE_CUDA=1 to enable."
 endif
 

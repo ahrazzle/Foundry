@@ -659,11 +659,11 @@ struct fc_cuda_ctx {
     CUfunction kern_attn_flash_decode_rows_q4_dev_ps;
     /* Hyper-connection residual (hyper_conn.ptx): [weight type: 0 F32, 1 BF16],
      * the mixer's second launch also by token tile [1 token, 4 tokens]. */
-    CUfunction kern_hc_down[3];         /* by weight type: F32, BF16, Q8_0 (optional) */
-    CUfunction kern_hc_down_nx[3];      /* batches: after kern_hc_norm */
-    CUfunction kern_hc_up_mix[3][2];
-    CUfunction kern_hc_down_rx[3];      /* large batches: 4 rows per warp, 16-token tiles */
-    CUfunction kern_hc_up_mix_t[3];     /* large batches: 8-token tiles, warp sums at once */
+    CUfunction kern_hc_down[4];         /* by weight type: F32, BF16, Q8_0, Q8_0 lanes (optional) */
+    CUfunction kern_hc_down_nx[4];      /* batches: after kern_hc_norm */
+    CUfunction kern_hc_up_mix[4][2];
+    CUfunction kern_hc_down_rx[4];      /* large batches: 4 rows per warp, 16-token tiles */
+    CUfunction kern_hc_up_mix_t[4];     /* large batches: 8-token tiles, warp sums at once */
     CUfunction kern_hc_combine;
     CUfunction kern_hc_norm;
 
@@ -1478,6 +1478,15 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
             for (int i = 0; i < 6; i++)
                 if (p_cuModuleGetFunction(q8_funcs[i], ctx->mod_hc, q8_names[i]) != CUDA_SUCCESS)
                     *q8_funcs[i] = NULL;
+            const char *q8l_names[] = { "fc_hc_down_q8l", "fc_hc_down_nx_q8l",
+                                        "fc_hc_up_mix_q8l", "fc_hc_up_mix_q8l_nt4",
+                                        "fc_hc_down_rx_q8l", "fc_hc_up_mix_q8l_nt8" };
+            CUfunction *q8l_funcs[] = { &ctx->kern_hc_down[3], &ctx->kern_hc_down_nx[3],
+                                        &ctx->kern_hc_up_mix[3][0], &ctx->kern_hc_up_mix[3][1],
+                                        &ctx->kern_hc_down_rx[3], &ctx->kern_hc_up_mix_t[3] };
+            for (int i = 0; i < 6; i++)
+                if (p_cuModuleGetFunction(q8l_funcs[i], ctx->mod_hc, q8l_names[i]) != CUDA_SUCCESS)
+                    *q8l_funcs[i] = NULL;
         }
     }
 }
@@ -8405,6 +8414,42 @@ int fc_hc_q80_available_ctx(fc_cuda_ctx *ctx)
            ctx->kern_hc_up_mix_t[2];
 }
 
+int fc_hc_q8l_available_ctx(fc_cuda_ctx *ctx)
+{
+    return fc_hc_available_ctx(ctx) && ctx->kern_hc_down[3] && ctx->kern_hc_down_nx[3] &&
+           ctx->kern_hc_up_mix[3][0] && ctx->kern_hc_up_mix[3][1] && ctx->kern_hc_down_rx[3] &&
+           ctx->kern_hc_up_mix_t[3];
+}
+
+/* Rounds per group of a lanes-layout row (hyper_conn.cu fc_hc_q8l_rounds). */
+static size_t fc_hc_q8l_rounds(size_t cols)
+{
+    return cols % 512 == 0 ? 4 : cols % 256 == 0 ? 2 : 1;
+}
+
+int fc_hc_q8l_pack(const void *src, void *dst, size_t rows, size_t cols, size_t stride)
+{
+    if (!src || !dst || src == dst || cols == 0 || cols % 128 || stride < cols / 32 * 34)
+        return -1;
+    const size_t R = fc_hc_q8l_rounds(cols), gbytes = 136 * R, ng = cols / (128 * R);
+    for (size_t r = 0; r < rows; r++) {
+        const unsigned char *in = (const unsigned char *)src + r * stride;
+        unsigned char *out = (unsigned char *)dst + r * stride;
+        memcpy(out + ng * gbytes, in + ng * gbytes, stride - ng * gbytes);   /* row padding */
+        for (size_t g = 0; g < ng; g++) {
+            const unsigned char *gi = in + g * gbytes;
+            unsigned char *go = out + g * gbytes;
+            for (size_t j = 0; j < 32 * R; j++) {   /* chunk j: lane j % 32, round j / 32 */
+                const size_t lane = j % 32, u = j / 32, blk = j / 8, at = j % 8;
+                memcpy(go + 4 * (lane * R + u), gi + blk * 34 + 2 + 4 * at, 4);
+                if (at == 0)   /* the block's scale, once */
+                    memcpy(go + 128 * R + 2 * ((lane / 8) * R + u), gi + blk * 34, 2);
+            }
+        }
+    }
+    return 0;
+}
+
 /* Batches of at least this many tokens take the large-batch kernels (fc_hc_down_rx_*,
  * fc_hc_up_mix_*_nt8; same bits). FC_HC_BATCH_MIN_N=<n> moves it; 0 = never (the 8-token
  * [D;J] and 4-token U tiles at every n). */
@@ -8445,10 +8490,14 @@ static int fc_hc_dims_ok(const fc_hc_dims *d, int n)
 }
 
 /* 16-byte loads (8 BF16 or 4 F32 weights) need whole chunks per row and 16-byte rows; Q8_0
- * chunks need whole blocks per row (16-bit loads, 2-byte rows). */
+ * chunks need whole blocks per row (16-bit loads, 2-byte rows); the lanes layout whole groups
+ * (128 weights) and 16-byte rows. */
 static int fc_hc_vec_ok(int wt, int cols, int row_stride, const fc_buffer *a,
                         const fc_buffer *b)
 {
+    if (wt == 3)
+        return cols % 128 == 0 && row_stride % 16 == 0 && a->dptr % 16 == 0 &&
+               (!b || b->dptr % 16 == 0);
     if (wt == 2)
         return cols % 32 == 0 && row_stride % 2 == 0 && a->dptr % 2 == 0 &&
                (!b || b->dptr % 2 == 0);
@@ -8459,7 +8508,7 @@ static int fc_hc_vec_ok(int wt, int cols, int row_stride, const fc_buffer *a,
 /* Bytes of a row of `cols` weights of type wt (Q8_0: whole blocks only, else 0). */
 static size_t fc_hc_row_bytes(int wt, size_t cols)
 {
-    if (wt == 2)
+    if (wt >= 2)
         return cols % 32 ? 0 : cols / 32 * 34;
     return cols * (wt ? 2 : 4);
 }
@@ -8470,7 +8519,8 @@ static int fc_hc_check(const fc_hc_dims *d, const fc_hc_weights *w, const fc_hc_
 {
     const size_t hcd = (size_t)d->hc * (size_t)d->n_embd, f = sizeof(float);
     const size_t e = (size_t)d->n_embd, hc = (size_t)d->hc, lr = (size_t)d->low_rank;
-    const int wt = w->wtype == 30 ? 1 : w->wtype == 0 ? 0 : w->wtype == 8 ? 2 : -1;
+    const int wt = w->wtype == 30 ? 1 : w->wtype == 0 ? 0 : w->wtype == 8 ? 2 :
+                   w->wtype == FC_HC_WTYPE_Q8_0_LANES ? 3 : -1;
     if (wt < 0)
         return -1;
     const size_t drow = fc_hc_row_bytes(wt, hcd), urow = fc_hc_row_bytes(wt, lr);
@@ -8555,10 +8605,14 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
                                 FC_HC_MAX_STREAMS) * sizeof(float);
     const int big = fc_hc_large_batch(n);
-    const int tile = big ? FC_HC_UP_TILE : n >= FC_HC_TILE_TOKENS ? FC_HC_TILE_TOKENS : 1;
+    /* the 4-token U tile from n = 2: each U row read once per tile (measured: n = 3 283 -> 240 us) */
+    const int tile = big ? FC_HC_UP_TILE : n >= 2 ? FC_HC_TILE_TOKENS : 1;
     const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
     if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
-        (wt == 2 && !fc_hc_q80_available_ctx(ctx))) {
+        (wt == 2 && !fc_hc_q80_available_ctx(ctx)) ||
+        (wt == 3 && (!fc_hc_q8l_available_ctx(ctx) ||
+                     !fc_hc_vec_ok(3, hcd, w->down_stride, w->down, w->inject) ||
+                     !fc_hc_vec_ok(3, lr, w->up_stride, w->up, NULL)))) {
         fprintf(stderr, "[fc_cuda] hc_mix: weight type, buffer or shared size refused\n");
         return -1;
     }
