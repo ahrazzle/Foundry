@@ -8473,6 +8473,13 @@ static int fc_hc_large_batch(int n)
     return min_n && n >= min_n && n > 1;
 }
 
+/* Largest batch whose launch 1 stays fused (each token's row blocks read the weights again):
+ * measured per launch, Q8_0 n = 2 109 vs norm + nx 118 us, lanes n = 3 122 vs 127 us. */
+static int fc_hc_fused_max(int wt)
+{
+    return wt == 3 ? 3 : wt == 2 ? 2 : 1;
+}
+
 static CUdeviceptr fc_hc_ptr(const fc_buffer *b)
 {
     return b ? b->dptr : 0;
@@ -8562,13 +8569,13 @@ typedef struct {
     float eps;
 } fc_hc_args;
 
-/* Launch 1 for the whole batch: fused (decode, or rows without 16-byte loads), else the
+/* Launch 1 for the whole batch: fused (small batches, or rows without vector loads), else the
  * norm then the token-tiled [D;J]. */
 static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
 {
     const int rows = a->lr + (a->wj ? a->hc : 0);
     const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
-    if (a->n == 1 || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0) {
+    if (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0) {
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
         return fc_hc_launch(ctx, ctx->kern_hc_down[wt], row_blocks, (unsigned)a->n,
@@ -8607,8 +8614,9 @@ int fc_hc_mix_ctx(fc_cuda_ctx *ctx, const fc_hc_dims *dims, const fc_hc_weights 
     const size_t norm_shared = ((size_t)hcd + FC_HC_MAX_STREAMS * (size_t)FC_HC_WARPS +
                                 FC_HC_MAX_STREAMS) * sizeof(float);
     const int big = fc_hc_large_batch(n);
-    /* the 4-token U tile from n = 2: each U row read once per tile (measured: n = 3 283 -> 240 us) */
-    const int tile = big ? FC_HC_UP_TILE : n >= 2 ? FC_HC_TILE_TOKENS : 1;
+    /* the 4-token U tile from n = 3: each U row read once per tile (measured per launch, Q8_0
+     * n = 3 132 -> 111 us; at n = 2 the 1-token tile is faster, 90 vs 100 us) */
+    const int tile = big ? FC_HC_UP_TILE : n >= 3 ? FC_HC_TILE_TOKENS : 1;
     const size_t up_shared = (size_t)tile * (size_t)lr * sizeof(float);
     if (wt < 0 || norm_shared > FC_HC_SHARED_MAX || up_shared > FC_HC_SHARED_MAX ||
         (wt == 2 && !fc_hc_q80_available_ctx(ctx)) ||
