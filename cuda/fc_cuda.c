@@ -8491,13 +8491,15 @@ static int fc_hc_dims_ok(const fc_hc_dims *d, int n)
 
 /* 16-byte loads (8 BF16 or 4 F32 weights) need whole chunks per row and 16-byte rows; Q8_0
  * chunks need whole blocks per row (16-bit loads, 2-byte rows); the lanes layout whole groups
- * (128 weights) and 16-byte rows. */
+ * (128 weights) and rows aligned to its code loads (4 R bytes: 16, 8 or 4). */
 static int fc_hc_vec_ok(int wt, int cols, int row_stride, const fc_buffer *a,
                         const fc_buffer *b)
 {
-    if (wt == 3)
-        return cols % 128 == 0 && row_stride % 16 == 0 && a->dptr % 16 == 0 &&
-               (!b || b->dptr % 16 == 0);
+    if (wt == 3) {
+        const unsigned al = 4u * (unsigned)fc_hc_q8l_rounds((size_t)cols);
+        return cols % 128 == 0 && row_stride % al == 0 && a->dptr % al == 0 &&
+               (!b || b->dptr % al == 0);
+    }
     if (wt == 2)
         return cols % 32 == 0 && row_stride % 2 == 0 && a->dptr % 2 == 0 &&
                (!b || b->dptr % 2 == 0);

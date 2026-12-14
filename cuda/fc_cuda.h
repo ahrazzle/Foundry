@@ -1852,7 +1852,8 @@ typedef struct {
  * 0 (F32) or 8 (Q8_0: GGUF block_q8_0 rows, same bits as the F32 widening; needs
  * fc_hc_q80_available_ctx), or FC_HC_WTYPE_Q8_0_LANES (Q8_0 rows through fc_hc_q8l_pack: the
  * same bits as Q8_0, fewer load instructions; needs fc_hc_q8l_available_ctx, rows a multiple
- * of 128 weights, 16-byte strides and buffers). The merged [D ; J] tensor is passed as two
+ * of 128 weights, strides and buffers aligned to 4 R bytes: 16 for rows of a multiple of 512
+ * weights, 8 for 256, 4 for 128). The merged [D ; J] tensor is passed as two
  * views of one buffer (fc_buffer_offset_view): down = its first low_rank rows, inject = the
  * rest. Strides are bytes per row. */
 #define FC_HC_WTYPE_Q8_0_LANES 0x10008
