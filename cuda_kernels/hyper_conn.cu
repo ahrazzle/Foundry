@@ -61,9 +61,12 @@
 #define FC_HC_DOWN_TILE 8         /* fc_hc_down_nx_*: tokens per block */
 #define FC_HC_STAGE 1024          /* fc_hc_down_nx_*: Xn floats per token per stage */
 /* fc_hc_down_nx4_* (small batches): tokens per block, Xn floats per token per stage, the first
- * weight round loaded before the stage (PRE), the next stage's Xn in registers (DB). */
+ * weight round loaded before the stage (PRE), the next stage's Xn in registers (DB). Defaults =
+ * the fastest of 8 (bench_hc_nx, sm_37, lanes us): norm + this at n = 2 / 3 / 4 63.7 / 78.6 / 79.8
+ * vs 87.1 fused / 128.1 / 144.7 norm + nx; tile 4 was 25-45% slower at n = 2-4. Shared memory:
+ * TILE * STAGE floats, twice with DB (cuda/fc_cuda.c FC_HC_NX4_SHARED). */
 #ifndef FC_HC_NX4_TILE
-#define FC_HC_NX4_TILE 4
+#define FC_HC_NX4_TILE 2
 #endif
 #ifndef FC_HC_NX4_STAGE
 #define FC_HC_NX4_STAGE 1024
