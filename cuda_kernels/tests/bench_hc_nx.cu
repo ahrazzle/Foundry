@@ -57,13 +57,14 @@ static uint32_t rnd32(void) {
 }
 static float frand(void) { return (float)(rnd32() >> 8) / 8388608.0f - 1.0f; }
 
-/* Random Q8_0 rows: codes uniform, scale fp16 0x1419 (about 0.001). */
+/* Random Q8_0 rows: codes uniform, scales fp16 0x1400..0x14ff (about 0.001; varied, so a
+ * build that mixes up blocks' scales fails the bit compare). */
 static void q8_rows(unsigned char *q, size_t rows, size_t cols) {
     const size_t stride = cols / 32 * 34;
     for (size_t r = 0; r < rows; r++)
         for (size_t b = 0; b < cols / 32; b++) {
             unsigned char *blk = q + r * stride + b * 34;
-            blk[0] = 0x19;
+            blk[0] = (unsigned char)(rnd32() >> 24);
             blk[1] = 0x14;
             for (int k = 0; k < 32; k++)
                 blk[2 + k] = (unsigned char)(rnd32() >> 24);
