@@ -217,6 +217,24 @@ static inline uint32_t ftmoe_list_a1(uint32_t s0, uint32_t col0, uint32_t column
 }
 
 /* ------------------------------------------------------------------------------------
+ * The NVFP4 EXPERT build (`rtriad_nvfp4`: -DFT_RTRIAD_MOE=1 -DFT_RTRIAD_NVFP4=1, Inkling p150 plan 1.1,
+ * resident_matmul_nvfp4_compute.h). B is a stack of NVFP4_IN tiles (576 B: 64 B e4m3 scales S, then 512 B
+ * e2m1 nibbles; foundry convert/ft_nvfp4.h), read as two halves into a codes page (cb 1, Bfp4_b, exponents
+ * preset 127) and a scale page (cb 2, Bfp4_b, datums preset 1.0), decoded on the core into bf16 pages
+ * (cb 3, a whole pass: Kt x NB pages) and multiplied with the SrcA transpose. Indirect, K-experts and LIST
+ * as above; no expander, no mailbox jobs.
+ * ---------------------------------------------------------------------------------- */
+#define FT_TT_NVFP4_TILE_BYTES 576u
+#define FT_TT_NVFP4_SCALE_BYTES 64u
+#define FT_TT_NVFP4_CODE_BYTES 512u
+#define FT_TT_NVFP4_CB_SCALES 2u
+#define FT_TT_NVFP4_CB_W 3u
+#define FT_TT_NVFP4_EXPONENT_127_WORD 0x7F7F7F7Fu
+#define FT_TT_NVFP4_DATUM_ONE_WORD 0x44444444u /* two Bfp4_b datums, sign 0, magnitude 4 = 1.0 */
+/** Flag word bit 31, the ORIENTATION red: no SrcA transpose, so act x W instead of act x W^T. */
+#define FT_TT_NVFP4_FLAG_NO_TRANSPOSE (1u << 31)
+
+/* ------------------------------------------------------------------------------------
  * Error code, continuing resident_queue_protocol.h's kErr list (which ends at 12).
  * ---------------------------------------------------------------------------------- */
 

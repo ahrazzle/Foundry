@@ -125,7 +125,14 @@
 #endif
 #include "resident_matmul_resadd_compute.h"
 #endif
-#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
+/* The NVFP4 expert build (program `rtriad_nvfp4`, Inkling p150 plan 1.1): resident_matmul_nvfp4_compute.h.
+ * It is an MoE build (indirect experts, K-experts, LIST) without the BFP6 expander, so no helper jobs. */
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+#if !defined(FT_RTRIAD_MOE) || !FT_RTRIAD_MOE
+#error "resident_matmul_compute.c: FT_RTRIAD_NVFP4 is an MoE build; build it with FT_RTRIAD_MOE=1"
+#endif
+#define FTMOE_HELP_BLOCK(ctx) ((void)0)
+#elif defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
 #include "resident_matmul_moe_helpers.h"
 #if defined(FT_TRISC_UNPACK)
 #define FTMOE_WORKER 2u
@@ -186,6 +193,14 @@ static void matmul_select_weight_format(uint32_t weight_bfp4, uint32_t cb_in1)
 #define MATMUL_HIGH_FIDELITY (FT_CB_MATH_FIDELITY != 0)
 #define MATMUL_INNER_LOOPS (MATMUL_HIGH_FIDELITY ? (uint32_t)FT_CB_MATH_FIDELITY : 1u)
 #define MATMUL_FIDELITY_INCREMENT (MATMUL_HIGH_FIDELITY ? 1u : 0u)
+#endif
+
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+#include "resident_matmul_nvfp4_compute.h"
+/* SrcA is the DECODED weight CB (bf16), not cb_in1 (the codes). */
+#define FTMM_SRCA_CB(cb_in1) FTNV_CB_W
+#else
+#define FTMM_SRCA_CB(cb_in1) cb_in1
 #endif
 
 /* M5: which in0 shape the unpacker and the MOP are configured for. 0 = the full tile the
@@ -417,6 +432,11 @@ static void compute_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *p
                                uint32_t cb_in0, uint32_t cb_in1, uint32_t cb_out,
                                uint32_t wait_mode)
 {
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+    /* The NVFP4 build has its own descriptor body (resident_matmul_nvfp4_compute.h). */
+    compute_one_nvfp4(ctx, parameters, cb_in0, cb_in1, cb_out, wait_mode);
+    return;
+#endif
     const uint32_t tile_rows = parameters[kMatmulTileRows];
     const uint32_t tile_inner = parameters[kMatmulTileInner];
     const uint32_t tile_cols = parameters[kMatmulTileCols];
@@ -608,7 +628,7 @@ void kernel_main(void)
 
     ftq_context_init(&ctx);
     ftq_status_set(&ctx, kStateBoot);
-#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
+#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE && !(defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4)
     ftmoe_boot();
 #endif
 
@@ -623,17 +643,18 @@ void kernel_main(void)
      * which is also why one resident binary serves one opcode set rather than one op
      * (docs/tt_bringup_log.md 17.8 note 2). */
     FT_TENSIX_UNPACK(ft_tensix_unpack_hw_configure_ab(
-        ft_cb_unpack_src_format[cb_in1], ft_cb_unpack_src_format[cb_in0], ft_cb_unpack_dst_format[cb_in1],
-        ft_cb_unpack_dst_format[cb_in0], ft_cb_unpack_tile_face_rows[cb_in1],
-        ft_cb_unpack_tile_face_rows[cb_in0], ft_cb_unpack_tile_num_faces[cb_in1],
-        ft_cb_unpack_tile_num_faces[cb_in0], ft_tensix_cb(cb_in1)->fifo_page_size,
+        ft_cb_unpack_src_format[FTMM_SRCA_CB(cb_in1)], ft_cb_unpack_src_format[cb_in0],
+        ft_cb_unpack_dst_format[FTMM_SRCA_CB(cb_in1)], ft_cb_unpack_dst_format[cb_in0],
+        ft_cb_unpack_tile_face_rows[FTMM_SRCA_CB(cb_in1)],
+        ft_cb_unpack_tile_face_rows[cb_in0], ft_cb_unpack_tile_num_faces[FTMM_SRCA_CB(cb_in1)],
+        ft_cb_unpack_tile_num_faces[cb_in0], ft_tensix_cb(FTMM_SRCA_CB(cb_in1))->fifo_page_size,
         ft_tensix_cb(cb_in0)->fifo_page_size));
 #if defined(FT_RTRIAD_MIXW) && FT_RTRIAD_MIXW
     FT_TENSIX_UNPACK(mm_weight_bfp4 = 0u); /* hw_configure just set cb_in1's (Bfp8_b) format */
 #endif
 
     FT_TENSIX_MATH(ftmm_math_pack_sync_init());
-    FT_TENSIX_MATH(ft_tensix_math_hw_configure(ft_cb_unpack_dst_format[cb_in1],
+    FT_TENSIX_MATH(ft_tensix_math_hw_configure(ft_cb_unpack_dst_format[FTMM_SRCA_CB(cb_in1)],
                                                ft_cb_unpack_dst_format[cb_in0], FT_CB_DST_ACCUM_FP32));
 
     FT_TENSIX_PACK(ft_tensix_pack_hw_configure(
@@ -648,8 +669,8 @@ void kernel_main(void)
                                               MATMUL_INNER_LOOPS, MATMUL_HIGH_FIDELITY));
     FT_TENSIX_UNPACK(ft_tensix_unpack_ab_matmul_init(
         0 /*transpose*/,
-        (uint32_t)ft_cb_unpack_tile_num_faces[cb_in1] * ft_cb_unpack_tile_face_rows[cb_in1] *
-                FT_TENSIX_FACE_C_DIM - 1u,
+        (uint32_t)ft_cb_unpack_tile_num_faces[FTMM_SRCA_CB(cb_in1)] *
+                ft_cb_unpack_tile_face_rows[FTMM_SRCA_CB(cb_in1)] * FT_TENSIX_FACE_C_DIM - 1u,
         (uint32_t)ft_cb_unpack_tile_num_faces[cb_in0] * ft_cb_unpack_tile_face_rows[cb_in0] *
                 FT_TENSIX_FACE_C_DIM - 1u,
         1u /*kt_dim*/));

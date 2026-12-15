@@ -1,0 +1,910 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file test_inkling_moe_nvfp4.c
+ * @brief Inkling-2-Mini on p150, plan 1.1 (gate G2, spec §10 / §15) on the card: the resident matmul triad
+ *   reading a ROUTED NVFP4 EXPERT (`rtriad_nvfp4`: NVFP4_IN stack in DRAM, expert chosen on the card from the
+ *   routing slot, decoded on the core by route R1, multiplied with the SrcA transpose).
+ *
+ * THE GATE IS BYTE IDENTITY. The decode is exact (plan 0.3, G1) and the transposed matmul equals the plain
+ * one over host-transposed tiles (plan 0.2), so the NVFP4 arm must write the SAME BYTES as the stock bf16
+ * `rtriad` (HiFi4, fp32 Dst) reading host-expanded, host-transposed bf16 tiles of the chosen experts at
+ * host-computed addresses. The reference arm is also checked against a host fp64 product (a sanity bar, not
+ * the gate), so a reference that computes the wrong thing cannot pass by agreeing with a wrong kernel.
+ *
+ * One core (FT_TT_TENSIX_INDEX, default 75). Shapes are Inkling's (spec §2): gate/up Kt = 72 (2304 in), a
+ * member's slice of Nt = 16 columns at column offset 24 of the 72; the routed down Kt = 36 (1152 in) per
+ * expert. Stacks of 8 random NVFP4 experts (every e2m1 code, S uniform over the normal e4m3 range
+ * 0x08..0x7e; T is the epilogue's, plan 1.2, not here). Stages:
+ *   rounds   8 descriptors (one a slot rank, each to its own output block), 3 rounds of fresh experts,
+ *            activations and routing (one repeats an expert), output poisoned before every arm
+ *   nb2      round 0 again at column block NB = 2 (the SrcA tile stride over decoded pages)
+ *   reds     idx_shift, stride_off, nvfp4_lut_bit (rtriad_nvfp4_lutred), nvfp4_scale_off
+ *            (rtriad_nvfp4_scalered), orientation (no SrcA transpose): each DIFFERS; idx_bound: REFUSED with
+ *            kErrMoeExpertIndex, then the good path again IDENTICAL on the same core
+ *   kexp     the routed down + weighted sum as ONE descriptor (K = 8 experts x 36), vs the bf16 arm over a
+ *            host-built K-concatenation; red idx_shift DIFFERS
+ *   list     LIST gate/up over cells 96..207 of a 3-entry list (crosses an expert boundary and the list end),
+ *            LIST K-concat down (5 blocks, 2 past the list end), each vs the dense equivalent; red entry shift
+ * Price: host wall around each arm (the decode is the difference).
+ *
+ * Usage (run_inkling_moe_nvfp4.sh builds the programs and probes the cores):
+ *   FT_TT_FIRMWARE_DIR=<prog>/rtriad FT_TT_TENSIX_INDEX=75 ./build-inkmoe/test_inkling_moe_nvfp4 \
+ *     <prog>/rtriad <prog>/rtriad_nvfp4 <prog>/rtriad_nvfp4_lutred <prog>/rtriad_nvfp4_scalered
+ *
+ * @status New 2026-12-16 (Inkling-2-Mini on p150, plan 1.1).
+ * @issues None
+ * @todo None
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../convert/ft_nvfp4.h"
+#include "../kernels/resident_matmul_block_protocol.h"
+#include "../kernels/resident_matmul_moe_protocol.h"
+#include "../kernels/resident_matmul_multicast_protocol.h"
+#include "ft_tt_group.h"
+#include "ft_tt_hardware_session.h"
+#include "ft_tt_nvfp4_decode.h"
+#include "ft_tt_op_dispatch.h"
+#include "ft_tt_op_l1_layout.h"
+#include "ft_tt_program_directory.h"
+#include "ft_tt_queue.h"
+#include "ft_tt_test_report.h"
+#include "ft_tt_watchdog.h"
+
+#define TILE_VALUES 1024u
+#define BF16_TILE 2048u
+#define NV_TILE FT_NVFP4_TILE_BYTES
+#define EXPERTS 8u
+#define RANKS 8u
+/* Gate/up (w13): 2304 out (gate rows then up rows) x 2304 in; a member's slice of NT columns at C0. */
+#define KT 72u
+#define NT_FULL 72u
+#define NT 16u
+#define C0 24u
+#define DEPTH 24u
+#define EXPERT_TILES (KT * NT_FULL)
+#define STRIDE (EXPERT_TILES * NV_TILE) /* 2,985,984 B */
+/* Down (w2): 2304 out x 1152 in, per expert Kt 36; the same NT slice at C0D. */
+#define DOWN_KT 36u
+#define C0D 40u
+#define DOWN_TILES (DOWN_KT * NT_FULL)
+#define DOWN_STRIDE (DOWN_TILES * NV_TILE) /* 1,492,992 B */
+/* LIST mode. */
+#define LIST_N 3u
+#define LIST_CELL0 96u
+#define LIST_NT 112u   /* cells 96..207: entry 1 (96..143), entry 2 (144..207) */
+#define LIST_END_NT 48u /* a second descriptor, cells 192..239: entry 2 then 3 past n */
+#define LIST_BLOCKS 5u /* K-concat: entries 0..2 real, 3..4 past n */
+
+#define OUT_TILES 128u
+#define C_BYTES (OUT_TILES * BF16_TILE)
+/* Rings: every chunk (24, 48, 36) divides them; the decoded-weight ring holds the longest pass (288). */
+#define RING_IN 144u
+#define RING_W 288u
+
+#define BANK_A 0u
+#define BANK_B 1u
+#define BANK_R 2u
+#define BANK_C 3u
+#define BANK_SLOT 0u
+#define DRAM_BASE 0x00200000u
+#define A_DOWN_BASE (DRAM_BASE + 0x00080000u)
+#define SLOT_ADDRESS (DRAM_BASE + 0x00400000u)
+#define DOWN_BASE (DRAM_BASE + 0x02000000u)
+#define R_KEXP_BASE (DRAM_BASE + 0x02000000u)
+#define R_LIST_BASE (DRAM_BASE + 0x03000000u)
+#define R_LISTD_BASE (DRAM_BASE + 0x04800000u)
+
+#define CB_IN0 0u
+#define CB_IN1 1u
+#define CB_OUT 16u
+#define CB_SCRATCH 31u
+#define QUEUE_CAPACITY 64u
+#define TIMEOUT_MS 60000u
+#define IDLE_SPIN_LIMIT 400000000u
+#define CB_SPIN_LIMIT 400000000u
+#define POISON 0x5Au
+#define MAX_DESCRIPTORS 8u
+#define TRIAD_MASK                                                                                                 \
+    ((1u << FT_TT_PROC_DM0) | (1u << FT_TT_PROC_DM1) | (1u << FT_TT_PROC_MATH0) | (1u << FT_TT_PROC_MATH1) |    \
+     (1u << FT_TT_PROC_MATH2))
+
+typedef struct {
+    ft_tt_hardware_session session;
+    ft_tt_firmware_set firmware;
+    ft_tt_noc_coord dram[8];
+    uint32_t index;
+    ft_tt_launch_core_placement placement[1];
+    ft_tt_queue queue[1];
+    ft_tt_core_group group;
+    ft_tt_program_directory bf16, nvfp4, lutred, scalered;
+    ft_tt_launch_config config;
+    unsigned char cb_buffer[FT_TT_NUM_CIRCULAR_BUFFERS * FT_TT_WORDS_PER_LOCAL_CB_CONFIG * 4];
+    uint32_t scratch;
+    unsigned char *stack;   /* EXPERTS x EXPERT_TILES NVFP4_IN tiles */
+    uint16_t *expanded;     /* the same, bf16, IN orientation */
+    uint16_t *a;            /* KT activation tiles (all 32 rows random) */
+    unsigned char *reference, *observed;
+    uint32_t idx[RANKS];
+} moe_test;
+
+typedef struct {
+    const ft_tt_program_directory *program;
+    bool nvfp4;                /* the CB layout of rtriad_nvfp4 (else the stock bf16 rtriad's) */
+    uint32_t stride, count;    /* the residency's kArgMoeExpertStride / kArgMoeExpertCount */
+    uint32_t descriptors;
+    uint32_t words[MAX_DESCRIPTORS][FT_TT_QUEUE_MATMUL_WORDS];
+    uint32_t a1[MAX_DESCRIPTORS];
+    uint64_t microseconds;     /* out: host wall clock, enqueue to completion */
+    uint32_t error;            /* out: the queue's error field */
+    bool completed;            /* out */
+} moe_arm;
+
+static uint32_t g_random = 1u;
+
+static uint32_t random_u32(void)
+{
+    g_random ^= g_random << 13;
+    g_random ^= g_random >> 17;
+    g_random ^= g_random << 5;
+    return g_random;
+}
+
+static float random_value(void)
+{
+    return ((float)(random_u32() >> 8) / (float)(1u << 24)) * 2.0f - 1.0f;
+}
+
+static uint64_t now_us(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+static uint16_t bf16_of(float value)
+{
+    uint32_t u;
+
+    memcpy(&u, &value, 4);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+static float float_of_bf16(uint16_t b)
+{
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static int dram_io(moe_test *t, uint32_t bank, uint32_t address, void *bytes, size_t count, bool write)
+{
+    size_t offset = 0;
+
+    while (offset < count) {
+        size_t chunk = count - offset > 0x10000u ? 0x10000u : count - offset;
+        int rc = write ? t->session.noc.write(t->session.noc.user, (uint16_t)t->dram[bank].x,
+                                              (uint16_t)t->dram[bank].y, (uint64_t)address + offset,
+                                              (unsigned char *)bytes + offset, chunk)
+                       : t->session.noc.read(t->session.noc.user, (uint16_t)t->dram[bank].x,
+                                             (uint16_t)t->dram[bank].y, (uint64_t)address + offset,
+                                             (unsigned char *)bytes + offset, chunk);
+        if (rc != FT_TT_OK)
+            return rc;
+        offset += chunk;
+    }
+    return FT_TT_OK;
+}
+
+/** `tiles` random NVFP4_IN tiles: random nibbles, S uniform over the normal e4m3 range. */
+static void random_nvfp4(unsigned char *out, size_t tiles)
+{
+    for (size_t t = 0; t < tiles; t++) {
+        unsigned char *tile = out + t * NV_TILE;
+
+        for (uint32_t s = 0; s < FT_NVFP4_TILE_SCALE_BYTES; s++)
+            tile[s] = (unsigned char)(0x08u + random_u32() % (0x7Fu - 0x08u));
+        for (uint32_t b = FT_NVFP4_TILE_SCALE_BYTES; b < NV_TILE; b++)
+            tile[b] = (unsigned char)random_u32();
+    }
+}
+
+/** bf16 tiles of `count` NVFP4_IN tiles, transposed into the stock rtriad's orientation (rows = K). */
+static int expand_transposed(const unsigned char *tiles, size_t count, uint16_t *out)
+{
+    uint16_t *in = malloc(count * BF16_TILE);
+    int rc = -1;
+
+    if (in && ft_nvfp4_expand_tiles(tiles, count, in) == FT_NVFP4_OK) {
+        ft_tt_nvfp4_decode_transpose_tiles(in, (uint32_t)count, out);
+        rc = 0;
+    }
+    free(in);
+    return rc;
+}
+
+/** Fresh activations and a fresh gate/up stack (NVFP4 + its bf16 IN expansion), uploaded. */
+static int upload_gate_up(moe_test *t, uint32_t seed)
+{
+    int rc;
+
+    g_random = seed;
+    for (size_t i = 0; i < (size_t)KT * TILE_VALUES; i++)
+        t->a[i] = bf16_of(random_value());
+    random_nvfp4(t->stack, (size_t)EXPERTS * EXPERT_TILES);
+    rc = ft_nvfp4_expand_tiles(t->stack, (size_t)EXPERTS * EXPERT_TILES, t->expanded) == FT_NVFP4_OK ? FT_TT_OK
+                                                                                                 : FT_TT_ERROR;
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_A, DRAM_BASE, t->a, (size_t)KT * BF16_TILE, true);
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_B, DRAM_BASE, t->stack, (size_t)EXPERTS * STRIDE, true);
+    return rc;
+}
+
+/** The reference B for rank r: expert idx[r]'s columns C0..C0+NT-1, transposed, at DRAM_BASE + r * slice. */
+static int upload_rank_reference(moe_test *t)
+{
+    uint16_t *ref = malloc((size_t)RANKS * NT * KT * BF16_TILE);
+    int rc = FT_TT_ENOMEM;
+
+    if (ref) {
+        rc = FT_TT_OK;
+        for (uint32_t r = 0; r < RANKS && rc == FT_TT_OK; r++)
+            if (expand_transposed(t->stack + ((size_t)t->idx[r] * EXPERT_TILES + (size_t)C0 * KT) * NV_TILE,
+                                  (size_t)NT * KT, ref + (size_t)r * NT * KT * TILE_VALUES) != 0)
+                rc = FT_TT_ERROR;
+        if (rc == FT_TT_OK)
+            rc = dram_io(t, BANK_R, DRAM_BASE, ref, (size_t)RANKS * NT * KT * BF16_TILE, true);
+    }
+    free(ref);
+    return rc;
+}
+
+static int write_slot(moe_test *t, const uint32_t *idx, uint32_t count, uint32_t list_n)
+{
+    uint32_t slot[FT_TT_MOE_SLOT_ENTRIES];
+
+    memset(slot, list_n != 0u ? 0xEE : 0, sizeof(slot)); /* LIST: entries past n are garbage, never read */
+    memcpy(slot, idx, count * sizeof(uint32_t));
+    if (list_n != 0u)
+        slot[FT_TT_MOE_LIST_COUNT_ENTRY] = list_n;
+    return dram_io(t, BANK_SLOT, SLOT_ADDRESS, slot, sizeof(slot), true);
+}
+
+static int place_cbs(moe_test *t, bool nvfp4)
+{
+    ft_tt_op_cb_request bf16[4] = {
+        { CB_IN0, BF16_TILE, RING_IN },
+        { CB_IN1, BF16_TILE, RING_IN },
+        { CB_OUT, BF16_TILE, 2u },
+        { CB_SCRATCH, FT_TT_MOE_SCRATCH_BYTES, 1u },
+    };
+    ft_tt_op_cb_request nv[6] = {
+        { CB_IN0, BF16_TILE, RING_IN },
+        { CB_IN1, NV_TILE, RING_IN },
+        { FT_TT_NVFP4_CB_SCALES, NV_TILE, RING_IN },
+        { FT_TT_NVFP4_CB_W, BF16_TILE, RING_W },
+        { CB_OUT, BF16_TILE, 2u },
+        { CB_SCRATCH, FT_TT_MOE_SCRATCH_BYTES, 1u },
+    };
+    ft_tt_launch_cb_entry placed[6];
+    const unsigned count = nvfp4 ? 6u : 4u;
+    int rc = ft_tt_op_cb_place(nvfp4 ? nv : bf16, count, placed, t->cb_buffer, sizeof(t->cb_buffer),
+                               &t->config.local_cb_mask);
+
+    t->scratch = placed[count - 1u].address;
+    t->config.local_cb_config_address = FT_TT_OP_CB_CONFIG_ADDRESS;
+    t->config.brisc_noc_id = 0u;
+    return rc != FT_TT_OK ? rc : ((t->scratch & 63u) != 0u ? FT_TT_EINVAL : FT_TT_OK);
+}
+
+/** Descriptor words: Mt 1, pipelined, N-major; A in bank A, C block `c_tile` in bank C. */
+static void base_words(moe_test *t, uint32_t *w, uint32_t kt, uint32_t nt, uint32_t depth, uint32_t a_base,
+                       uint32_t b_bank, uint32_t b_base, uint32_t c_tile, uint32_t flags, uint32_t column_block)
+{
+    memset(w, 0, FT_TT_QUEUE_MATMUL_WORDS * sizeof(uint32_t));
+    w[FT_TT_QUEUE_MATMUL_TILE_ROWS] = 1u;
+    w[FT_TT_QUEUE_MATMUL_TILE_INNER] = kt;
+    w[FT_TT_QUEUE_MATMUL_TILE_COLS] = nt;
+    w[FT_TT_QUEUE_MATMUL_A_X] = t->dram[BANK_A].x;
+    w[FT_TT_QUEUE_MATMUL_A_Y] = t->dram[BANK_A].y;
+    w[FT_TT_QUEUE_MATMUL_A_BASE] = a_base;
+    w[FT_TT_QUEUE_MATMUL_B_X] = t->dram[b_bank].x;
+    w[FT_TT_QUEUE_MATMUL_B_Y] = t->dram[b_bank].y;
+    w[FT_TT_QUEUE_MATMUL_B_BASE] = b_base;
+    w[FT_TT_QUEUE_MATMUL_C_X] = t->dram[BANK_C].x;
+    w[FT_TT_QUEUE_MATMUL_C_Y] = t->dram[BANK_C].y;
+    w[FT_TT_QUEUE_MATMUL_C_BASE] = DRAM_BASE + c_tile * BF16_TILE;
+    w[FT_TT_QUEUE_MATMUL_DEPTH] = depth;
+    w[FT_TT_QUEUE_MATMUL_B_N_MAJOR] = 1u | (1u << 8) | flags;
+    w[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = ftmm_block_word(1u, column_block);
+}
+
+/** The 8 rank descriptors of the gate/up slice: NVFP4 (indirect, constant B base) or bf16 (host address). */
+static void rank_arm(moe_test *t, moe_arm *arm, const ft_tt_program_directory *program, bool nvfp4, uint32_t flags,
+                     uint32_t column_block)
+{
+    memset(arm, 0, sizeof(*arm));
+    arm->program = program;
+    arm->nvfp4 = nvfp4;
+    arm->stride = STRIDE;
+    arm->count = EXPERTS;
+    arm->descriptors = RANKS;
+    for (uint32_t r = 0; r < RANKS; r++) {
+        if (nvfp4)
+            base_words(t, arm->words[r], KT, NT, DEPTH, DRAM_BASE, BANK_B, DRAM_BASE + C0 * KT * NV_TILE, r * NT,
+                       ftmoe_flags(r) | flags, column_block);
+        else
+            base_words(t, arm->words[r], KT, NT, DEPTH, DRAM_BASE, BANK_R, DRAM_BASE + r * NT * KT * BF16_TILE,
+                       r * NT, 0u, 1u);
+    }
+}
+
+/** Load, stage and kick one triad with the reader's MoE tail; then the arm's descriptors. */
+static int run_arm(moe_test *t, moe_arm *arm)
+{
+    static const unsigned processors[5] = { FT_TT_PROC_DM0, FT_TT_PROC_DM1, FT_TT_PROC_MATH0, FT_TT_PROC_MATH1,
+                                            FT_TT_PROC_MATH2 };
+    const ft_tt_launch_core_placement *core = &t->placement[0];
+    uint32_t args[5][kArgMoeCount];
+    ft_tt_op_args blocks[5];
+    uint32_t completed = 0u;
+    uint64_t started;
+    int rc;
+
+    memset(args, 0, sizeof(args));
+    memset(t->observed, POISON, C_BYTES);
+    rc = dram_io(t, BANK_C, DRAM_BASE, t->observed, C_BYTES, true);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_op_program_load(&t->session.noc, core->x, core->y, &arm->program->program, NULL, &t->config);
+    if (rc == FT_TT_OK)
+        rc = place_cbs(t, arm->nvfp4);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_queue_init(&t->session.noc, core->x, core->y, FT_TT_OP_QUEUE_BASE, QUEUE_CAPACITY,
+                              ft_tt_queue_make_nonce(), &t->queue[0]);
+    for (unsigned p = 0; p < 5u && rc == FT_TT_OK; p++) {
+        ft_tt_queue_kernel_binding binding;
+
+        rc = ft_tt_group_kernel_binding(&t->group, 0u, processors[p], FT_TT_PROC_DM1, IDLE_SPIN_LIMIT,
+                                        CB_SPIN_LIMIT, &binding);
+        if (rc == FT_TT_OK)
+            rc = ft_tt_queue_kernel_args(&t->queue[0], &binding, args[p]);
+        blocks[p].processor = processors[p];
+        blocks[p].values = args[p];
+        blocks[p].count = p == 0u ? kArgMoeCount : FT_TT_QUEUE_KERNEL_ARG_COUNT;
+    }
+    args[0][kArgCoopRole] = FT_TT_RESIDENT_COOP_ROLE_SOLO;
+    args[0][kArgMoeSlotX] = t->dram[BANK_SLOT].x;
+    args[0][kArgMoeSlotY] = t->dram[BANK_SLOT].y;
+    args[0][kArgMoeSlotAddress] = SLOT_ADDRESS;
+    args[0][kArgMoeExpertStride] = arm->stride;
+    args[0][kArgMoeExpertCount] = arm->count;
+    args[0][kArgMoeScratch] = t->scratch;
+    if (rc == FT_TT_OK) {
+        const uint32_t zeros[FT_TT_MOE_MAILBOX_BYTES / 4u] = { 0u };
+
+        rc = t->session.noc.write(t->session.noc.user, core->x, core->y,
+                                  FT_TT_OP_QUEUE_BASE + FT_TT_MOE_MAILBOX_OFFSET, zeros, sizeof(zeros));
+    }
+    if (rc == FT_TT_OK)
+        rc = ft_tt_op_stage(&t->session.noc, core->x, core->y, &t->config, t->cb_buffer, sizeof(t->cb_buffer),
+                            blocks, 5u);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_launch_send_go(&t->session.noc, core->x, core->y);
+    if (rc != FT_TT_OK)
+        return rc;
+
+    started = now_us();
+    for (uint32_t k = 0; k < arm->descriptors && rc == FT_TT_OK; k++) {
+        ft_tt_queue_descriptor descriptor;
+        uint32_t address = 0u;
+
+        rc = ft_tt_queue_write_matmul_parameters(&t->session.noc, &t->queue[0], k, arm->words[k], &address);
+        memset(&descriptor, 0, sizeof(descriptor));
+        descriptor.opcode = FT_TT_QUEUE_OP_MATMUL;
+        descriptor.a0 = address;
+        descriptor.a1 = arm->a1[k];
+        if (rc == FT_TT_OK)
+            rc = ft_tt_queue_enqueue(&t->session.noc, &t->queue[0], &descriptor, 1u);
+    }
+    arm->completed = rc == FT_TT_OK && ft_tt_queue_wait_completed(&t->session.noc, &t->queue[0], arm->descriptors,
+                                                                  TIMEOUT_MS, &completed) == FT_TT_OK;
+    arm->microseconds = now_us() - started;
+    (void)ft_tt_queue_read_field(&t->session.noc, &t->queue[0], FT_TT_QUEUE_FIELD_ERROR, &arm->error);
+    {
+        ft_tt_core_group solo = t->group;
+        uint32_t unstopped = 0u;
+
+        solo.cores.count = 1u;
+        rc = ft_tt_watchdog_shutdown(&t->session.noc, &solo, TIMEOUT_MS, &unstopped);
+        ft_tt_test_check_fmt("the triad retires when asked", rc == FT_TT_OK && unstopped == 0u, "rc=%d unstopped=%u",
+                             rc, unstopped);
+    }
+    return dram_io(t, BANK_C, DRAM_BASE, t->observed, C_BYTES, false);
+}
+
+static size_t differing_bytes(const unsigned char *a, const unsigned char *b, size_t count)
+{
+    size_t n = 0;
+
+    for (size_t i = 0; i < count; i++)
+        n += a[i] != b[i];
+    return n;
+}
+
+static size_t poison_bytes(const unsigned char *a, size_t count)
+{
+    size_t n = 0;
+
+    for (size_t i = 0; i < count; i++)
+        n += a[i] == POISON;
+    return n;
+}
+
+/**
+ * The SANITY bar on a gate/up output: out[r][n] vs the fp64 product of the activation rows and the release
+ * values of expert idx[rank]'s column C0 + n (IN tiles: W[n][k]), over all 32 rows. Returns the worst
+ * |card - host| / max |host| of the block.
+ */
+static double rank_error(const moe_test *t, const unsigned char *out, uint32_t rank)
+{
+    double worst = 0.0, scale = 0.0;
+    double *host = malloc((size_t)32u * NT * 32u * sizeof(double));
+
+    if (!host)
+        return 1.0;
+    for (uint32_t n = 0; n < NT; n++) {
+        for (uint32_t c = 0; c < 32u; c++) {
+            for (uint32_t r = 0; r < 32u; r++) {
+                double sum = 0.0;
+
+                for (uint32_t kt = 0; kt < KT; kt++) {
+                    const size_t tile = (size_t)t->idx[rank] * EXPERT_TILES + (size_t)(C0 + n) * KT + kt;
+
+                    for (uint32_t kc = 0; kc < 32u; kc++)
+                        sum += (double)float_of_bf16(t->a[(size_t)kt * TILE_VALUES +
+                                                          ft_tt_nvfp4_decode_face_index(r, kc)]) *
+                               (double)float_of_bf16(
+                                   t->expanded[tile * TILE_VALUES + ft_tt_nvfp4_decode_face_index(c, kc)]);
+                }
+                host[((size_t)n * 32u + c) * 32u + r] = sum;
+                if (fabs(sum) > scale)
+                    scale = fabs(sum);
+            }
+        }
+    }
+    for (uint32_t n = 0; n < NT; n++) {
+        const uint16_t *tile = (const uint16_t *)(const void *)(out + ((size_t)rank * NT + n) * BF16_TILE);
+
+        for (uint32_t c = 0; c < 32u; c++)
+            for (uint32_t r = 0; r < 32u; r++) {
+                const double d = fabs((double)float_of_bf16(tile[ft_tt_nvfp4_decode_face_index(r, c)]) -
+                                      host[((size_t)n * 32u + c) * 32u + r]);
+                if (d > worst)
+                    worst = d;
+            }
+    }
+    free(host);
+    return scale > 0.0 ? worst / scale : 1.0;
+}
+
+static void stage_rounds(moe_test *t)
+{
+    static const uint32_t routes[3][RANKS] = {
+        { 5u, 2u, 7u, 0u, 3u, 6u, 1u, 4u },
+        { 1u, 1u, 6u, 3u, 7u, 0u, 2u, 5u },
+        { 7u, 4u, 0u, 2u, 6u, 5u, 3u, 1u },
+    };
+    uint64_t ref_us = 0u, nv_us = 0u;
+    moe_arm arm;
+
+    for (uint32_t round = 0; round < 3u; round++) {
+        double worst = 0.0;
+        int rc;
+
+        ft_tt_test_step("round %u: experts %u %u %u %u %u %u %u %u (Kt %u, Nt %u at column %u)", round,
+                        routes[round][0], routes[round][1], routes[round][2], routes[round][3], routes[round][4],
+                        routes[round][5], routes[round][6], routes[round][7], KT, NT, C0);
+        memcpy(t->idx, routes[round], sizeof(t->idx));
+        rc = upload_gate_up(t, 0x1F400000u + round);
+        if (rc == FT_TT_OK)
+            rc = upload_rank_reference(t);
+        if (rc == FT_TT_OK)
+            rc = write_slot(t, t->idx, RANKS, 0u);
+        ft_tt_test_check_fmt("operands, reference and routing slot uploaded", rc == FT_TT_OK, "rc=%d", rc);
+        if (rc != FT_TT_OK)
+            return;
+
+        rank_arm(t, &arm, &t->bf16, false, 0u, 1u);
+        rc = run_arm(t, &arm);
+        memcpy(t->reference, t->observed, C_BYTES);
+        ft_tt_test_check_fmt("REFERENCE arm (stock bf16 rtriad, host-expanded transposed experts) completes",
+                             rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d completed=%d error=%u", rc,
+                             arm.completed, arm.error);
+        ref_us += arm.microseconds;
+        for (uint32_t r = 0; r < RANKS; r++) {
+            const double e = rank_error(t, t->reference, r);
+
+            if (e > worst)
+                worst = e;
+        }
+        ft_tt_test_check_fmt("SANITY: the reference arm == host fp64 act x W^T (max err / max |out| < 2^-7)",
+                             worst < 1.0 / 128.0, "worst %.3g", worst);
+
+        rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
+        rc = run_arm(t, &arm);
+        ft_tt_test_check_fmt("NVFP4 arm (rtriad_nvfp4, NVFP4 stack, expert from the slot) completes",
+                             rc == FT_TT_OK && arm.completed && arm.error == 0u, "rc=%d completed=%d error=%u", rc,
+                             arm.completed, arm.error);
+        ft_tt_test_check_fmt("GATE G2: NVFP4 output BYTE-IDENTICAL to the reference (8 ranks x 16 tiles)",
+                             differing_bytes(t->observed, t->reference, (size_t)RANKS * NT * BF16_TILE) == 0u,
+                             "%zu of %u bytes differ",
+                             differing_bytes(t->observed, t->reference, (size_t)RANKS * NT * BF16_TILE),
+                             RANKS * NT * BF16_TILE);
+        ft_tt_test_check_fmt("...and wrote over the poison",
+                             poison_bytes(t->observed, (size_t)RANKS * NT * BF16_TILE) * 100u <
+                                 (size_t)RANKS * NT * BF16_TILE,
+                             "%zu poison bytes", poison_bytes(t->observed, (size_t)RANKS * NT * BF16_TILE));
+        nv_us += arm.microseconds;
+    }
+    printf("PRICE: 8 descriptors (Mt=1 Kt=%u Nt=%u), mean of 3 rounds, host wall: bf16 %.1f us, NVFP4 %.1f us "
+           "(%.4f us a weight tile more; %.4f us a weight tile NVFP4)\n",
+           KT, NT, (double)ref_us / 3.0, (double)nv_us / 3.0,
+           ((double)nv_us - (double)ref_us) / 3.0 / (RANKS * NT * KT), (double)nv_us / 3.0 / (RANKS * NT * KT));
+}
+
+/** Round 2's operands are still on the card: NB = 2 and the reds against its reference. */
+static void stage_nb2_and_reds(moe_test *t)
+{
+    uint32_t shifted[RANKS], bound[RANKS];
+    const size_t bytes = (size_t)RANKS * NT * BF16_TILE;
+    moe_arm arm;
+    int rc;
+
+    ft_tt_test_step("column block NB = 2 (SrcA tile stride over decoded pages)");
+    rank_arm(t, &arm, &t->nvfp4, true, 0u, 2u);
+    rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("GATE: NB = 2 BYTE-IDENTICAL to the reference", rc == FT_TT_OK && arm.completed &&
+                             arm.error == 0u && differing_bytes(t->observed, t->reference, bytes) == 0u,
+                         "rc=%d completed=%d error=%u, %zu bytes differ", rc, arm.completed, arm.error,
+                         differing_bytes(t->observed, t->reference, bytes));
+
+    ft_tt_test_step("reds: each must DIFFER from the reference, or be refused");
+    for (uint32_t k = 0; k < RANKS; k++)
+        shifted[k] = (t->idx[k] + 1u) % EXPERTS;
+    rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
+    rc = write_slot(t, shifted, RANKS, 0u);
+    if (rc == FT_TT_OK)
+        rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("RED idx_shift: completes and DIFFERS",
+                         rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
+                         "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
+                         differing_bytes(t->observed, t->reference, bytes));
+
+    rc = write_slot(t, t->idx, RANKS, 0u);
+    rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
+    arm.stride = STRIDE + NV_TILE;
+    if (rc == FT_TT_OK)
+        rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("RED stride_off: completes and DIFFERS",
+                         rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
+                         "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
+                         differing_bytes(t->observed, t->reference, bytes));
+
+    rank_arm(t, &arm, &t->lutred, true, 0u, 1u);
+    rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("RED nvfp4_lut_bit (rtriad_nvfp4_lutred): completes and DIFFERS",
+                         rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
+                         "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
+                         differing_bytes(t->observed, t->reference, bytes));
+
+    rank_arm(t, &arm, &t->scalered, true, 0u, 1u);
+    rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("RED nvfp4_scale_off (rtriad_nvfp4_scalered): completes and DIFFERS",
+                         rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
+                         "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
+                         differing_bytes(t->observed, t->reference, bytes));
+
+    rank_arm(t, &arm, &t->nvfp4, true, FT_TT_NVFP4_FLAG_NO_TRANSPOSE, 1u);
+    rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("RED orientation (no SrcA transpose): completes and DIFFERS",
+                         rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
+                         "rc=%d completed=%d, %zu bytes differ", rc, arm.completed,
+                         differing_bytes(t->observed, t->reference, bytes));
+
+    /* idx_bound: ONE descriptor naming expert EXPERTS. The refusal ends the reader (q36 test's note). */
+    memcpy(bound, t->idx, sizeof(bound));
+    bound[0] = EXPERTS;
+    rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
+    arm.descriptors = 1u;
+    rc = write_slot(t, bound, RANKS, 0u);
+    if (rc == FT_TT_OK)
+        rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("RED idx_bound: REFUSED with kErrMoeExpertIndex, nothing retired",
+                         rc == FT_TT_OK && !arm.completed && arm.error == (uint32_t)kErrMoeExpertIndex,
+                         "rc=%d completed=%d error=%u", rc, arm.completed, arm.error);
+    ft_tt_test_check_fmt("...and nothing outside its own block was written",
+                         poison_bytes(t->observed + NT * BF16_TILE, C_BYTES - NT * BF16_TILE) ==
+                             C_BYTES - NT * BF16_TILE,
+                         "%zu of %u bytes poison", poison_bytes(t->observed + NT * BF16_TILE, C_BYTES - NT * BF16_TILE),
+                         C_BYTES - NT * BF16_TILE);
+
+    rank_arm(t, &arm, &t->nvfp4, true, 0u, 1u);
+    rc = write_slot(t, t->idx, RANKS, 0u);
+    if (rc == FT_TT_OK)
+        rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("after the refusal the NVFP4 arm runs again on the same core, IDENTICAL",
+                         rc == FT_TT_OK && arm.completed && arm.error == 0u &&
+                             differing_bytes(t->observed, t->reference, bytes) == 0u,
+                         "rc=%d completed=%d error=%u, %zu bytes differ", rc, arm.completed, arm.error,
+                         differing_bytes(t->observed, t->reference, bytes));
+}
+
+/** A down stack of EXPERTS experts (NVFP4) uploaded; the K-concatenation of `blocks` entries of `list`
+ *  (columns C0D.., transposed bf16; entries >= n zero) at `ref_base` in bank R; A of `blocks` x 36 tiles. */
+static int upload_down(moe_test *t, uint32_t seed, const uint32_t *list, uint32_t n, uint32_t blocks,
+                       uint32_t ref_base, unsigned char *stack)
+{
+    const size_t a_tiles = (size_t)blocks * DOWN_KT;
+    uint16_t *a = malloc(a_tiles * BF16_TILE);
+    uint16_t *cat = calloc((size_t)NT * blocks * DOWN_KT, BF16_TILE);
+    uint16_t *column = malloc((size_t)DOWN_KT * BF16_TILE);
+    int rc = FT_TT_ENOMEM;
+
+    if (a && cat && column) {
+        g_random = seed;
+        for (size_t i = 0; i < a_tiles * TILE_VALUES; i++)
+            a[i] = bf16_of(random_value());
+        random_nvfp4(stack, (size_t)EXPERTS * DOWN_TILES);
+        rc = FT_TT_OK;
+        for (uint32_t c = 0; c < NT && rc == FT_TT_OK; c++)
+            for (uint32_t b = 0; b < n && rc == FT_TT_OK; b++) {
+                if (expand_transposed(stack + ((size_t)list[b] * DOWN_TILES + (size_t)(C0D + c) * DOWN_KT) * NV_TILE,
+                                      DOWN_KT, column) != 0)
+                    rc = FT_TT_ERROR;
+                else
+                    memcpy(cat + ((size_t)c * blocks * DOWN_KT + (size_t)b * DOWN_KT) * TILE_VALUES, column,
+                           (size_t)DOWN_KT * BF16_TILE);
+            }
+    }
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_A, A_DOWN_BASE, a, a_tiles * BF16_TILE, true);
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_B, DOWN_BASE, stack, (size_t)EXPERTS * DOWN_STRIDE, true);
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_R, ref_base, cat, (size_t)NT * blocks * DOWN_KT * BF16_TILE, true);
+    free(a);
+    free(cat);
+    free(column);
+    return rc;
+}
+
+static void kexp_arm(moe_test *t, moe_arm *arm, bool nvfp4, uint32_t blocks, uint32_t ref_base, uint32_t a1)
+{
+    memset(arm, 0, sizeof(*arm));
+    arm->program = nvfp4 ? &t->nvfp4 : &t->bf16;
+    arm->nvfp4 = nvfp4;
+    arm->stride = DOWN_STRIDE;
+    arm->count = EXPERTS;
+    arm->descriptors = 1u;
+    arm->a1[0] = a1;
+    if (nvfp4)
+        base_words(t, arm->words[0], blocks * DOWN_KT, NT, DOWN_KT, A_DOWN_BASE, BANK_B,
+                   DOWN_BASE + C0D * DOWN_KT * NV_TILE, 0u, ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS, 1u);
+    else
+        base_words(t, arm->words[0], blocks * DOWN_KT, NT, DOWN_KT, A_DOWN_BASE, BANK_R, ref_base, 0u, 0u, 1u);
+}
+
+static void stage_k_experts(moe_test *t)
+{
+    unsigned char *stack = malloc((size_t)EXPERTS * DOWN_STRIDE);
+    uint32_t shifted[RANKS];
+    const size_t bytes = (size_t)NT * BF16_TILE;
+    moe_arm arm;
+    int rc;
+
+    ft_tt_test_step("K-concatenated experts: the routed down + weighted sum as one descriptor (Kt = 8 x %u)",
+                    DOWN_KT);
+    rc = stack ? upload_down(t, 0xD0000000u, t->idx, RANKS, RANKS, R_KEXP_BASE, stack) : FT_TT_ENOMEM;
+    if (rc == FT_TT_OK)
+        rc = write_slot(t, t->idx, RANKS, 0u);
+    ft_tt_test_check_fmt("down operands uploaded", rc == FT_TT_OK, "rc=%d", rc);
+    if (rc == FT_TT_OK) {
+        kexp_arm(t, &arm, false, RANKS, R_KEXP_BASE, 0u);
+        rc = run_arm(t, &arm);
+        memcpy(t->reference, t->observed, bytes);
+        ft_tt_test_check_fmt("REFERENCE K-concatenation (bf16 rtriad, Kt = 288) completes",
+                             rc == FT_TT_OK && arm.completed && poison_bytes(t->reference, bytes) * 100u < bytes,
+                             "rc=%d completed=%d", rc, arm.completed);
+        kexp_arm(t, &arm, true, RANKS, 0u, 0u);
+        rc = run_arm(t, &arm);
+        ft_tt_test_check_fmt("GATE G2: K-experts NVFP4 descriptor BYTE-IDENTICAL to the reference K-concatenation",
+                             rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) == 0u,
+                             "rc=%d completed=%d error=%u, %zu bytes differ", rc, arm.completed, arm.error,
+                             differing_bytes(t->observed, t->reference, bytes));
+        printf("PRICE: K-experts down (Kt=%u Nt=%u, %u NVFP4 tiles) %.1f us host wall\n", RANKS * DOWN_KT, NT,
+               RANKS * DOWN_KT * NT, (double)arm.microseconds);
+        for (uint32_t k = 0; k < RANKS; k++)
+            shifted[k] = (t->idx[k] + 1u) % EXPERTS;
+        rc = write_slot(t, shifted, RANKS, 0u);
+        if (rc == FT_TT_OK)
+            rc = run_arm(t, &arm);
+        ft_tt_test_check_fmt("RED idx_shift on the K-experts descriptor: DIFFERS",
+                             rc == FT_TT_OK && arm.completed && differing_bytes(t->observed, t->reference, bytes) > 0u,
+                             "rc=%d, %zu bytes differ", rc, differing_bytes(t->observed, t->reference, bytes));
+    }
+    free(stack);
+}
+
+/** One LIST gate/up descriptor over cells cell0..cell0+nt-1 and its dense equivalent at R_LIST_BASE. */
+static int list_gate_up(moe_test *t, const uint32_t *list, uint32_t cell0, uint32_t nt, unsigned char *reference)
+{
+    uint16_t *dense = calloc((size_t)nt * KT, BF16_TILE);
+    moe_arm arm;
+    int rc = dense ? FT_TT_OK : FT_TT_ENOMEM;
+
+    for (uint32_t j = 0; j < nt && rc == FT_TT_OK; j++) {
+        const uint32_t cell = cell0 + j, s = cell / NT_FULL, col = cell % NT_FULL;
+
+        if (s < LIST_N && expand_transposed(t->stack + ((size_t)list[s] * EXPERT_TILES + (size_t)col * KT) * NV_TILE,
+                                            KT, dense + (size_t)j * KT * TILE_VALUES) != 0)
+            rc = FT_TT_ERROR;
+    }
+    if (rc == FT_TT_OK)
+        rc = dram_io(t, BANK_R, R_LIST_BASE, dense, (size_t)nt * KT * BF16_TILE, true);
+    free(dense);
+    memset(&arm, 0, sizeof(arm));
+    arm.program = &t->bf16;
+    arm.descriptors = 1u;
+    base_words(t, arm.words[0], KT, nt, DEPTH, DRAM_BASE, BANK_R, R_LIST_BASE, 0u, 0u, 1u);
+    if (rc == FT_TT_OK)
+        rc = run_arm(t, &arm);
+    memcpy(reference, t->observed, C_BYTES);
+    ft_tt_test_check_fmt("dense LIST reference completes", rc == FT_TT_OK && arm.completed, "rc=%d", rc);
+    memset(&arm, 0, sizeof(arm));
+    arm.program = &t->nvfp4;
+    arm.nvfp4 = true;
+    arm.descriptors = 1u;
+    arm.stride = STRIDE;
+    arm.count = EXPERTS;
+    arm.a1[0] = ftmoe_list_a1(0u, cell0, NT_FULL);
+    base_words(t, arm.words[0], KT, nt, DEPTH, DRAM_BASE, BANK_B, DRAM_BASE, 0u, ftmoe_flags(0u), 1u);
+    if (rc == FT_TT_OK)
+        rc = run_arm(t, &arm);
+    ft_tt_test_check_fmt("GATE G2: LIST gate/up BYTE-IDENTICAL to the dense equivalent",
+                         rc == FT_TT_OK && arm.completed &&
+                             differing_bytes(reference, t->observed, (size_t)nt * BF16_TILE) == 0u,
+                         "cells %u..%u: rc=%d completed=%d error=%u, %zu bytes differ", cell0, cell0 + nt - 1u, rc,
+                         arm.completed, arm.error, differing_bytes(reference, t->observed, (size_t)nt * BF16_TILE));
+    return rc;
+}
+
+static void stage_list(moe_test *t)
+{
+    static const uint32_t list[LIST_N] = { 3u, 0u, 6u };
+    static const uint32_t shifted[LIST_N] = { 3u, 0u, 7u };
+    static const uint32_t down_list[LIST_N] = { 2u, 7u, 1u };
+    unsigned char *reference = malloc(C_BYTES);
+    unsigned char *stack = malloc((size_t)EXPERTS * DOWN_STRIDE);
+    moe_arm arm;
+    int rc;
+
+    ft_tt_test_step("LIST mode: gate/up over cells %u..%u and %u..%u of list {3, 0, 6} (n = %u); K-concat %u blocks",
+                    LIST_CELL0, LIST_CELL0 + LIST_NT - 1u, 192u, 192u + LIST_END_NT - 1u, LIST_N, LIST_BLOCKS);
+    if (!reference || !stack || upload_gate_up(t, 0xA1000000u) != FT_TT_OK) {
+        free(reference);
+        free(stack);
+        return;
+    }
+    rc = write_slot(t, list, LIST_N, LIST_N);
+    if (rc == FT_TT_OK)
+        rc = list_gate_up(t, list, 192u, LIST_END_NT, reference);
+    if (rc == FT_TT_OK)
+        rc = list_gate_up(t, list, LIST_CELL0, LIST_NT, reference);
+    if (rc == FT_TT_OK && write_slot(t, shifted, LIST_N, LIST_N) == FT_TT_OK) {
+        memset(&arm, 0, sizeof(arm));
+        arm.program = &t->nvfp4;
+        arm.nvfp4 = true;
+        arm.descriptors = 1u;
+        arm.stride = STRIDE;
+        arm.count = EXPERTS;
+        arm.a1[0] = ftmoe_list_a1(0u, LIST_CELL0, NT_FULL);
+        base_words(t, arm.words[0], KT, LIST_NT, DEPTH, DRAM_BASE, BANK_B, DRAM_BASE, 0u, ftmoe_flags(0u), 1u);
+        if (run_arm(t, &arm) == FT_TT_OK)
+            ft_tt_test_check_fmt("RED list_entry_shift: completes and DIFFERS",
+                                 arm.completed &&
+                                     differing_bytes(reference, t->observed, (size_t)LIST_NT * BF16_TILE) > 0u,
+                                 "%zu bytes differ", differing_bytes(reference, t->observed, (size_t)LIST_NT * BF16_TILE));
+    }
+
+    rc = upload_down(t, 0xA2000000u, down_list, LIST_N, LIST_BLOCKS, R_LISTD_BASE, stack);
+    if (rc == FT_TT_OK)
+        rc = write_slot(t, down_list, LIST_N, LIST_N);
+    if (rc == FT_TT_OK) {
+        kexp_arm(t, &arm, false, LIST_BLOCKS, R_LISTD_BASE, 0u);
+        rc = run_arm(t, &arm);
+        memcpy(reference, t->observed, C_BYTES);
+        kexp_arm(t, &arm, true, LIST_BLOCKS, 0u, ftmoe_list_a1(0u, 0u, NT_FULL));
+        if (rc == FT_TT_OK)
+            rc = run_arm(t, &arm);
+        ft_tt_test_check_fmt("GATE G2: LIST K-concat down BYTE-IDENTICAL to the dense K-concatenation (2 blocks past n)",
+                             rc == FT_TT_OK && arm.completed &&
+                                 differing_bytes(reference, t->observed, (size_t)NT * BF16_TILE) == 0u,
+                             "rc=%d completed=%d error=%u, %zu bytes differ", rc, arm.completed, arm.error,
+                             differing_bytes(reference, t->observed, (size_t)NT * BF16_TILE));
+    }
+    free(reference);
+    free(stack);
+}
+
+int main(int argc, char **argv)
+{
+    static moe_test t;
+    int rc;
+
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <rtriad> <rtriad_nvfp4> <rtriad_nvfp4_lutred> <rtriad_nvfp4_scalered>\n", argv[0]);
+        return 2;
+    }
+    t.index = 75u;
+    t.stack = malloc((size_t)EXPERTS * STRIDE);
+    t.expanded = malloc((size_t)EXPERTS * EXPERT_TILES * BF16_TILE);
+    t.a = malloc((size_t)KT * BF16_TILE);
+    t.reference = malloc(C_BYTES);
+    t.observed = malloc(C_BYTES);
+    if (!t.stack || !t.expanded || !t.a || !t.reference || !t.observed)
+        return 1;
+
+    rc = ft_tt_hardware_session_open(&t.session);
+    ft_tt_test_check_fmt("card opens", rc == FT_TT_OK, "%s", ft_tt_error_string(rc));
+    if (rc != FT_TT_OK)
+        return ft_tt_test_finish();
+    (void)ft_tt_tensix_index_from_environment(&t.index);
+    rc = ft_tt_hardware_session_claim_cores(&t.session, &t.index, 1u, "inkling p150 1.1 nvfp4 moe", NULL, NULL);
+    for (uint32_t bank = 0; bank < 8u && rc == FT_TT_OK; bank++)
+        rc = ft_tt_coord_dram_bank(&t.session.grid, bank, FT_TT_COORD_TRANSLATED, &t.dram[bank]);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_firmware_set_load(ft_tt_firmware_directory(), &t.firmware);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_program_directory_load(argv[1], TRIAD_MASK, &t.bf16);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_program_directory_load(argv[2], TRIAD_MASK, &t.nvfp4);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_program_directory_load(argv[3], TRIAD_MASK, &t.lutred);
+    if (rc == FT_TT_OK)
+        rc = ft_tt_program_directory_load(argv[4], TRIAD_MASK, &t.scalered);
+    if (rc == FT_TT_OK) {
+        memset(&t.group, 0, sizeof(t.group));
+        t.group.first_tensix_index = t.index;
+        t.group.tensix_index_count = 1u;
+        t.group.queues = t.queue;
+        t.group.resident_processor_mask = TRIAD_MASK;
+        rc = ft_tt_launch_core_set_init(&t.group.cores, t.placement, 1u);
+        if (rc == FT_TT_OK)
+            rc = ft_tt_launch_core_set_add_tensix(&t.group.cores, &t.session.grid, t.index, NULL);
+    }
+    if (rc == FT_TT_OK)
+        rc = ft_tt_core_boot_firmware(&t.session.noc, t.placement[0].x, t.placement[0].y, &t.firmware, NULL);
+    ft_tt_test_check_fmt("core claimed, programs loaded, firmware up", rc == FT_TT_OK, "index %u at (%u,%u): %s",
+                         t.index, t.placement[0].x, t.placement[0].y, ft_tt_error_string(rc));
+    if (rc == FT_TT_OK) {
+        stage_rounds(&t);
+        stage_nb2_and_reds(&t);
+        stage_k_experts(&t);
+        stage_list(&t);
+    }
+    ft_tt_hardware_session_close(&t.session);
+    return ft_tt_test_finish();
+}

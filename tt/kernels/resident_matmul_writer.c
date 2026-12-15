@@ -376,8 +376,9 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
                   destination_x, destination_y, destination_base, fan_x, fan_y, fan_base)
             : 0u;
 #endif
-#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
-    /* The reader's block arithmetic, from the same words (the depth collapse included). */
+#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE && !(defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4)
+    /* The reader's block arithmetic, from the same words (the depth collapse included). The NVFP4 build
+     * (`rtriad_nvfp4`) has no expansion jobs, so its writer neither counts nor helps. */
     const uint32_t tile_inner = parameters[kMatmulTileInner];
     const uint32_t requested_depth = parameters[kMatmulDepth];
     const uint32_t blocks_per_pass =
@@ -406,7 +407,7 @@ static bool write_one_matmul(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *par
         for (uint32_t nt = 0; nt < tile_cols; nt += column_block) {
             const uint32_t columns =
                 (tile_cols - nt) < column_block ? (tile_cols - nt) : column_block;
-#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
+#if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE && !(defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4)
             /* EXPANSION HELPER (worker 1): this pass's blocks are expanded before its output
              * tiles can exist, so the writer helps with them first (resident_matmul_moe_helpers.h). */
             for (uint32_t b = 0; b < blocks_per_pass; b++)

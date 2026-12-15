@@ -179,9 +179,17 @@ static bool ftmm_select_weight_tile(ftq_context *ctx, uint32_t flags)
  * instruction of theirs moves.
  * `-DFT_RTRIAD_MOE_RED_SHIFT=1` is the RED build: an expander off by one bit.
  * ========================================================================= */
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4 && (!defined(FT_RTRIAD_MOE) || !FT_RTRIAD_MOE)
+#error "resident_matmul_reader.c: FT_RTRIAD_NVFP4 is an MoE build; build it with FT_RTRIAD_MOE=1"
+#endif
 #if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
 #include "resident_matmul_moe_helpers.h"
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+/* NVFP4_IN tiles (spec §4): 64 B of e4m3 scales S, then 512 B of e2m1 nibbles. */
+#define B_DRAM_TILE_BYTES FT_TT_NVFP4_TILE_BYTES
+#else
 #define B_DRAM_TILE_BYTES BFP6_TILE_BYTES
+#endif
 /** K-concatenated experts (FT_TT_MOE_FLAG_K_EXPERTS): the descriptor's per-block expert
  *  offsets, resolved once from the slot, in the scratch's offset table (LIST mode reaches 256
  *  blocks). 0 blocks = an ordinary descriptor. FTMM_ZERO_COLUMN = an all-zero B block. */
@@ -936,6 +944,142 @@ static bool read_matmul_pipelined(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t
     return !ctx->aborting;
 }
 
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+/**
+ * NVFP4 EXPERT READER (`rtriad_nvfp4`, Inkling p150 plan 1.1, resident_matmul_nvfp4_compute.h). Per
+ * column-block pass, every B block of the pass first, then the pass's A blocks: the compute decodes a whole
+ * pass before its matmul starts, so A and B are not in lockstep and each ring needs only two chunks. A
+ * weight tile is two NoC reads, S into the scale page's exponent slots and the nibbles into the codes page's
+ * datum slots; ftnv_preset() wrote the other halves once. A column past the list (LIST mode) zero-fills its
+ * codes datums: every value decodes to +0. Indirect, K-experts and LIST bases resolve as in the MoE build;
+ * a refused index drains the descriptor (pages pushed, nothing read) and aborts it.
+ */
+static bool read_matmul_nvfp4(ftq_context *ctx, volatile FTQ_L1_PTR uint32_t *parameters, uint32_t depth,
+                              uint32_t row_block, uint32_t column_block, uint32_t a1)
+{
+    const uint32_t tile_rows = parameters[kMatmulTileRows];
+    const uint32_t tile_inner = parameters[kMatmulTileInner];
+    const uint32_t tile_cols = parameters[kMatmulTileCols];
+    const uint32_t a_x = parameters[kMatmulAX];
+    const uint32_t a_y = parameters[kMatmulAY];
+    const uint32_t a_base = parameters[kMatmulABase];
+    const uint32_t b_x = parameters[kMatmulBX];
+    const uint32_t b_y = parameters[kMatmulBY];
+    const bool list_mode = (a1 & FT_TT_MOE_A1_LIST) != 0u;
+    const uint32_t a_pages = depth * row_block;
+    const uint32_t b_pages = depth * column_block;
+    uint32_t b_base = parameters[kMatmulBBase];
+    bool no_read = (parameters[kMatmulBNMajor] & kMatmulProbeNoRead) != 0u;
+    bool refused = false, oversize = false;
+
+    if (!no_read && (list_mode ? !ftmm_list_resolve(a1, parameters[kMatmulBNMajor], tile_inner, depth, tile_cols)
+                               : !ftmm_indirect_base(parameters[kMatmulBNMajor], tile_inner, depth, &b_base))) {
+        no_read = true;
+        refused = true;
+    }
+    if (list_mode && column_block != 1u && !refused) {
+        no_read = true;
+        refused = true;
+        oversize = true;
+    }
+    if (!ft_tensix_cb_push_grid_is_safe(FT_TT_NVFP4_CB_SCALES, b_pages) && !refused) {
+        no_read = true;
+        refused = true;
+        oversize = true;
+    }
+
+    for (uint32_t mt = 0u; mt < tile_rows; mt += row_block) {
+        const uint32_t rows = (tile_rows - mt) < row_block ? (tile_rows - mt) : row_block;
+
+        for (uint32_t nt = 0u; nt < tile_cols; nt += column_block) {
+            const uint32_t columns = (tile_cols - nt) < column_block ? (tile_cols - nt) : column_block;
+
+            for (uint32_t kt = 0u; kt < tile_inner; kt += depth) {
+                uint32_t codes, scales, b_next;
+
+                if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_IN1, (int32_t)b_pages, WAIT_MODE) ||
+                    !ftq_cb_reserve_back_stoppable(ctx, (int32_t)FT_TT_NVFP4_CB_SCALES, (int32_t)b_pages, WAIT_MODE))
+                    return false;
+                codes = ft_tensix_cb_write_pointer(CB_IN1);
+                scales = ft_tensix_cb_write_pointer(FT_TT_NVFP4_CB_SCALES);
+                b_next = ftmm_b_offset(nt, kt, tile_inner, depth);
+                if (!ctx->aborting && !no_read && b_next == FTMM_ZERO_COLUMN) {
+                    for (uint32_t t = 0u; t < columns * depth; t++) {
+                        volatile uint32_t *datums = (volatile uint32_t *)(uintptr_t)(
+                            codes + t * FT_TT_NVFP4_TILE_BYTES + FT_TT_NVFP4_SCALE_BYTES);
+
+                        for (uint32_t w = 0u; w < FT_TT_NVFP4_CODE_BYTES / 4u; w++)
+                            datums[w] = 0u;
+                    }
+                    ft_bh_l1_cache_invalidate(); /* the stores land before the pages are pushed */
+                } else if (!ctx->aborting && !no_read) {
+                    /* One offset a block, a constant step a column (ftmm_issue_block's rule). */
+                    const uint32_t b_step = (ftmm_k_blocks != 0u ? depth : tile_inner) * B_DRAM_TILE_BYTES;
+
+                    for (uint32_t column = 0u; column < columns; column++, b_next += b_step) {
+                        for (uint32_t t = 0u; t < depth; t++) {
+                            const uint32_t page = (column * depth + t) * FT_TT_NVFP4_TILE_BYTES;
+                            const uint64_t tile =
+                                ft_tensix_noc_address(b_x, b_y, b_base + b_next + t * B_DRAM_TILE_BYTES);
+
+                            ft_tensix_noc_read(tile + FT_TT_NVFP4_SCALE_BYTES, codes + page + FT_TT_NVFP4_SCALE_BYTES,
+                                               FT_TT_NVFP4_CODE_BYTES);
+                            ft_tensix_noc_read(tile, scales + page, FT_TT_NVFP4_SCALE_BYTES);
+                        }
+                    }
+                    ft_tensix_noc_read_barrier();
+                }
+                ft_tensix_cb_push_back(CB_IN1, (int32_t)b_pages);
+                ft_tensix_cb_push_back(FT_TT_NVFP4_CB_SCALES, (int32_t)b_pages);
+            }
+            for (uint32_t kt = 0u; kt < tile_inner; kt += depth) {
+                uint32_t a_write;
+
+                if (!ftq_cb_reserve_back_stoppable(ctx, (int32_t)CB_IN0, (int32_t)a_pages, WAIT_MODE))
+                    return false;
+                a_write = ft_tensix_cb_write_pointer(CB_IN0);
+                if (!ctx->aborting && !no_read) {
+                    for (uint32_t row = 0u; row < rows; row++)
+                        ft_tensix_noc_read(
+                            ft_tensix_noc_address(a_x, a_y, a_base + ((mt + row) * tile_inner + kt) * IN0_TILE_BYTES),
+                            a_write + row * depth * IN0_TILE_BYTES, depth * IN0_TILE_BYTES);
+                    ft_tensix_noc_read_barrier();
+                }
+                ft_tensix_cb_push_back(CB_IN0, (int32_t)a_pages);
+            }
+        }
+    }
+    if (refused) {
+        FTMM_MOE_WHY(ctx, oversize ? 7u : 9u, b_pages, column_block);
+        ftq_abort(ctx, oversize ? kErrBadParameters : kErrMoeExpertIndex);
+    }
+    return !ctx->aborting;
+}
+
+/** Fill bytes [offset, offset + bytes) of every page of ring `cb` with `word`. */
+static void ftnv_preset_ring(uint32_t cb, uint32_t offset, uint32_t bytes, uint32_t word)
+{
+    const ft_tensix_cb_interface *ring = ft_tensix_cb(cb);
+    const uint32_t base = ring->fifo_limit - ring->fifo_size;
+
+    for (uint32_t page = 0u; page < ring->fifo_num_pages; page++) {
+        volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(base + page * ring->fifo_page_size + offset);
+
+        for (uint32_t w = 0u; w < bytes / 4u; w++)
+            p[w] = word;
+    }
+}
+
+/** The constant halves of every codes page (exponent 127) and scale page (datums 1.0), once a residency. */
+static void ftnv_preset(void)
+{
+    ftnv_preset_ring(CB_IN1, 0u, FT_TT_NVFP4_SCALE_BYTES, FT_TT_NVFP4_EXPONENT_127_WORD);
+    ftnv_preset_ring(FT_TT_NVFP4_CB_SCALES, FT_TT_NVFP4_SCALE_BYTES, FT_TT_NVFP4_CODE_BYTES,
+                     FT_TT_NVFP4_DATUM_ONE_WORD);
+    ft_bh_l1_cache_invalidate(); /* the stores land before any page is pushed */
+}
+#endif
+
 #if FTMM_GRID_AMC
 /**
  * An AMC descriptor (resident_matmul_amc_protocol.h): this core's B panel (its stash when a1
@@ -1321,6 +1465,11 @@ static bool read_one_matmul(ftq_context *ctx, coop_context *coop,
                                      starve_blocks, ftsw_reader_a2);
     }
 #endif
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+    if (pipelined && b_n_major && cooperative == 0u &&
+        (starve_blocks == 0u || (starve_blocks & 0x80000000u) != 0u))
+        return read_matmul_nvfp4(ctx, parameters, depth, row_block, column_block, starve_blocks);
+#endif
     if (pipelined && b_n_major && cooperative == 0u &&
         (starve_blocks == 0u || (starve_blocks & 0x80000000u) != 0u))
         return read_matmul_pipelined(ctx, parameters, depth, row_block, column_block,
@@ -1608,6 +1757,9 @@ void kernel_main(void)
 #endif
 #if defined(FT_RTRIAD_MOE) && FT_RTRIAD_MOE
     ftmoe_boot();
+#endif
+#if defined(FT_RTRIAD_NVFP4) && FT_RTRIAD_NVFP4
+    ftnv_preset();
 #endif
     ftq_status_set(&ctx, kStateBoot);
     ctx.control[kFieldState] = kStateBoot;
