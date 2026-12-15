@@ -129,6 +129,10 @@ INGOTTT_SOURCES := $(CONVERT)/ft_tt_ingottt.c \
                    test_ingottt.c
 INGOTTT_TARGET  := $(BUILD)/test_ingottt
 
+# NVFP4_IN + MXFP8 tile codecs (Inkling-2-Mini on p150, plan 0.1).
+NVFP4_SOURCES := $(CONVERT)/ft_bfp.c $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c $(TT)/ft_tt_tilize.c test_nvfp4.c
+NVFP4_TARGET  := $(BUILD)/test_nvfp4
+
 .PHONY: all check red clean bfp-reference bench format-map splice ingottt
 
 # ns a value of the block-float unpack (the CPU oracle's per-weight cost). Not part of check.
@@ -137,7 +141,7 @@ bench: | $(BUILD)
 	./$(BUILD)/bench_bfp_unpack
 
 all: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET)
+     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -174,13 +178,16 @@ $(ROUTE_TARGET): $(ROUTE_SOURCES) synthetic_hybrid_checkpoint.h | $(BUILD)
 $(INGOTTT_TARGET): $(INGOTTT_SOURCES) | $(BUILD)
 	$(CC) $(CFLAGS) $(INGOTTT_SOURCES) -o $@ $(LDLIBS)
 
+$(NVFP4_TARGET): $(NVFP4_SOURCES) | $(BUILD)
+	$(CC) $(CFLAGS) $(NVFP4_SOURCES) -o $@ $(LDLIBS)
+
 # Only the format-map pieces: a small build for a small disk.
 format-map: $(FORMAT_MAP_TARGET) $(ROUTE_TARGET)
 	./$(FORMAT_MAP_TARGET)
 	./$(ROUTE_TARGET)
 
 check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET)
+       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET)
 	./$(BFP_TARGET)
 	./$(BFP6_TARGET)
 	./$(SPLIT_TARGET)
@@ -191,10 +198,11 @@ check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARG
 	./$(SPLICE_TARGET)
 	./$(ROUTE_TARGET)
 	./$(INGOTTT_TARGET)
+	./$(NVFP4_TARGET)
 
 # Full rebuild, then run. Use this for every red/green pass.
 red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) \
-     $(ROUTE_TARGET) $(INGOTTT_TARGET)
+     $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET)
 	-./$(BFP_TARGET)
 	-./$(CONVERT_TARGET)
 	-./$(MOE_TARGET)
@@ -203,6 +211,7 @@ red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMA
 	-./$(SPLICE_TARGET)
 	-./$(ROUTE_TARGET)
 	-./$(INGOTTT_TARGET)
+	-./$(NVFP4_TARGET)
 
 # Only the IngotTT pieces.
 ingottt: $(INGOTTT_TARGET)
