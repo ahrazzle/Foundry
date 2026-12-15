@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# nvfp4_decode_matmul.cbtable
+#   NVFP4 decode inside the expert matmul (Inkling p150 plan 0.3; kernels/nvfp4_decode_matmul_compute.c): the
+#   activation (cb 0, resident), the codes and scale tiles (cb 1, 2, BFP4_B), the decoded or host bf16 weight
+#   tiles (cb 3), the output (cb 16). HiFi4: 8-bit weights need every phase (spec §5.1 step 5).
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  0  Float16_b 32 32 16 4
+cb  1  Bfp4_b    32 32 16 4
+cb  2  Bfp4_b    32 32 16 4
+cb  3  Float16_b 32 32 16 4
+cb 16  Float16_b 32 32 16 4
