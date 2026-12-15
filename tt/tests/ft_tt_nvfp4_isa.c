@@ -124,6 +124,8 @@ uint32_t ft_tt_nvfp4_isa_expect(ft_tt_nvfp4_isa_set set, const void *input, uint
         double v = ldexp((code & 7u) / 4.0, (int)exponent - 127);
 
         *gated = tile[k / FACE_ROW] != 0u && tile[k / FACE_ROW] != 255u;
+        if (code == 8u) /* sign set, magnitude 0: -Infinity in every BFP format (FloatBitPatterns.md) */
+            return 0xff800000u;
         return bits_of((code & 8u) ? -v : v, (code & 8u) != 0);
     }
 }

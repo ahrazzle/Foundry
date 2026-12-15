@@ -3,8 +3,8 @@
 /**
  * @file test_nvfp4_isa_model.c
  * @brief No card: the NVFP4 ISA probe's expectations (ft_tt_nvfp4_isa.c) against an independent
- *   decode — foundry's BFP4_B codec (ft_bfp.c, card-proven on BFP4_B tiles) and the e4m3 codec
- *   (ft_nvfp4.c) — and its reds: a perfect card scored against each deliberately wrong
+ *   decode — foundry's BFP4_B codec (ft_bfp.c, card-proven on BFP4_B tiles; its -0 for a sign + 0
+ *   datum is mapped to the ISA's -Infinity) and the e4m3 codec (ft_nvfp4.c) — and its reds: a perfect card scored against each deliberately wrong
  *   expectation (nibble order, exponent + 1, subnormal flush) must DIFFER.
  *
  * @status New 2026-12-15 (Inkling-2-Mini on p150, plan 0.2).
@@ -78,6 +78,10 @@ int main(void)
 
         ft_tt_test_check_fmt("input built", ft_tt_nvfp4_isa_input(set, in) == 0, "%s", names[s]);
         codec_decode(set, in, card);
+        if (set != FT_TT_NVFP4_ISA_FP8)
+            for (uint32_t i = 0; i < ft_tt_nvfp4_isa_tiles(set) * FT_TT_NVFP4_ISA_TILE_VALUES; i++)
+                if (card[i] == 0x80000000u) /* the host codec's -0 for sign + 0: the ISA's -Infinity */
+                    card[i] = 0xff800000u;
         codec_bad = ft_tt_nvfp4_isa_mismatches(set, in, card, FT_TT_NVFP4_ISA_RED_NONE);
         ft_tt_test_check_fmt("expectation == the codec's decode", codec_bad == 0u, "%s: %u differ", names[s], codec_bad);
         definition(set, in, card);

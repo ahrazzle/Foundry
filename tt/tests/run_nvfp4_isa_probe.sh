@@ -47,9 +47,10 @@ cd "$FD/tt/tests" && rm -rf build-nvfp4isa && make -f Makefile.nvfp4isa model > 
 say "host model rc=$? $(tail -1 "$OUT/model.txt")"
 make -C "$FD/tt/tools" PHASE1B=1 -j2 > "$OUT/tools.log" 2>&1 || stop "TOOLS DID NOT BUILD"
 
+export FT_TT_FIRMWARE_DIR=$PROG/nvisa_bfp4   # ft_tt_core boots its probe on this firmware
 FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv > "$OUT/cores_before.txt" 2>&1
 say "cores before: $(grep -a '^probe:' "$OUT/cores_before.txt" | tail -1)"
-FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/nvisa_bfp4 FT_TT_PROGRAM_DIR=$PROG FT_TT_TENSIX_INDEX=$CORE_INDEX \
+FT_TT_DRIVER=udrv FT_TT_PROGRAM_DIR=$PROG FT_TT_TENSIX_INDEX=$CORE_INDEX \
   timeout 900 ./build-nvfp4isa/test_nvfp4_isa_card > "$OUT/probe.txt" 2>&1
 say "probe rc=$?"
 grep -a "ok \|FAIL\|FACT" "$OUT/probe.txt" | cut -c1-240 | sed 's/^/   /' >> "$RES"

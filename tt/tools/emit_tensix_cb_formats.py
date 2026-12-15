@@ -13,7 +13,8 @@ Format codes are the hardware data-format codes from the public ISA documentatio
 (tt-isa-documentation, data-format and tile pages); everything else is Foundry-defined.
 
 Status: Complete for the formats modelled (Float32, Float16, Tf32, Float16_b, Bfp8_b, Bfp4_b,
-Bfp2_b, Fp8_e4m3). Fp8_e4m3 (1 B a datum, no block exponent) unpacks to Float16.
+Bfp2_b, Fp8_e4m3). Fp8_e4m3 (1 B a datum, no block exponent) is FP8 in and FP8 out of the
+unpacker (the ISA's format-conversion table: In = Out = FP8, SrcA holds it as FP16).
 Issues: None
 Todo: None
 """
@@ -176,8 +177,6 @@ def derive_role_formats(format_name, intermediate_format, dst_accum_mode):
     if format_name == "Float32":
         pack_source = "Float32" if dst_accum_mode else intermediate_format
         return ("Float32", intermediate_format, pack_source, "Float32")
-    if format_name == "Fp8_e4m3":
-        return ("Fp8_e4m3", "Float16", "Float16", "Fp8_e4m3")
     return (format_name,) * 4
 
 
