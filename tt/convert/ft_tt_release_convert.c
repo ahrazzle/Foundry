@@ -32,6 +32,8 @@
 #define TILE 32u
 #define BF16_TILE_BYTES 2048u
 #define NAME_BYTES 192
+/** A base name leaves room for the longest suffix (`_outer_scale_denominator`, `.scale`). */
+#define BASE_NAME_BYTES 128
 #define PREFIX "model.llm."
 
 /** A 2-D BF16 matmul weight: release suffix after `model.llm.layers.L.`, GGUF suffix, role. */
@@ -75,7 +77,7 @@ typedef struct {
     float denominator;
     uint64_t experts, rows, cols; /* rows = N (out), cols = K (in), logical */
     int nvfp4, w13;
-    char gguf[NAME_BYTES];
+    char gguf[BASE_NAME_BYTES];
 } expert_tensor;
 
 /* ---------- the streaming writer ---------- */
@@ -177,7 +179,7 @@ static void release_pages(const void *data, uint64_t bytes)
 /** Fill `t` for layer L, kind 0 (w13) / 1 (w2). Returns 1 found, 0 absent, or a negative status. */
 static int find_expert_tensor(fs_file *f, uint32_t layer, int w2, expert_tensor *t)
 {
-    char wn[NAME_BYTES], sn[NAME_BYTES], an[NAME_BYTES], dn[NAME_BYTES];
+    char wn[BASE_NAME_BYTES], sn[NAME_BYTES], an[NAME_BYTES], dn[NAME_BYTES];
     fs_tensor_info *info;
 
     snprintf(wn, sizeof wn, PREFIX "layers.%u.mlp.experts.%s_weight", layer, w2 ? "w2" : "w13");
