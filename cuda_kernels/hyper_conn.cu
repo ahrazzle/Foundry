@@ -111,7 +111,8 @@
  * (launch 2), 3 uses sigmoid instead of 2 * sigmoid for the combine weight (both combines),
  * 4 reads every Q8_0 chunk with the scale of the row's first block, 5 swaps the first two
  * FMAs of each chunk in the large-batch kernels (a rounding-only change), 6 gives each
- * lanes-layout chunk of a group the next round's scale. */
+ * lanes-layout chunk of a group the next round's scale, 7 sums the batched [D;J] (_nx, _nx4)
+ * lanes' partials in the other warp-tree order (rounding-only). */
 #ifndef FC_HC_RED
 #define FC_HC_RED 0
 #endif
@@ -787,7 +788,13 @@ __device__ __forceinline__ void fc_hc_down_nx_body(const float *Xn, const unsign
         return;
     #pragma unroll
     for (int t = 0; t < TILE; t++) {
+#if FC_HC_RED == 7   /* the warp tree in the other order: a rounding-only change */
+        float sum = d[t];
+        for (int o = 1; o < 32; o <<= 1)
+            sum += __shfl_xor(sum, o);
+#else
         const float sum = fc_hc_warp_sum(d[t]);
+#endif
         if (t < nt && (threadIdx.x & 31) == 0)
             fc_hc_store_row(sum, r, t0 + t, lr, hc, lo, inj);
     }
