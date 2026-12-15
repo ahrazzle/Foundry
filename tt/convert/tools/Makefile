@@ -73,3 +73,11 @@ $(BUILD)/%: %.c $(SOURCES) | $(BUILD)
 
 clean:
 	rm -rf $(BUILD)
+
+# Release safetensors -> FTTW v4 with the released values exact (Inkling-2-Mini on p150, plan 3.2).
+#   ./build/ft_tt_convert_release model.safetensors model.fttw   # converts, then verifies every value
+RELEASE_SOURCES := $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c $(CONVERT)/ft_tt_release_convert.c $(TT)/ft_tt_tilize.c
+$(BUILD)/safetensors.o: $(TT)/../safetensors/safetensors.c | $(BUILD)
+	$(CC) -std=c11 -O2 -D_DEFAULT_SOURCE -c $< -o $@
+$(BUILD)/ft_tt_convert_release: ft_tt_convert_release.c $(RELEASE_SOURCES) $(BUILD)/safetensors.o | $(BUILD)
+	$(CC) $(CFLAGS) ft_tt_convert_release.c $(RELEASE_SOURCES) $(BUILD)/safetensors.o -o $@ $(LDLIBS)

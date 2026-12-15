@@ -76,6 +76,10 @@ static uint32_t tile_bytes(uint32_t format)
         return 576u;
     case FT_TT_FORMAT_BFP6_B:
         return 832u;
+    case FT_TT_FORMAT_NVFP4_IN:
+        return 576u;
+    case FT_TT_FORMAT_MXFP8:
+        return 1056u;
     default:
         return 0u;
     }

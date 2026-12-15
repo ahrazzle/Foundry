@@ -168,6 +168,10 @@ const char *ft_tt_ledger_format_name(ft_tt_tensor_format format)
         return "bfp4_b";
     case FT_TT_FORMAT_BFP6_B:
         return "bfp6_b";
+    case FT_TT_FORMAT_NVFP4_IN:
+        return "nvfp4_in";
+    case FT_TT_FORMAT_MXFP8:
+        return "mxfp8";
     default:
         return "?";
     }

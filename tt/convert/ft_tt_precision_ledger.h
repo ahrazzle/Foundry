@@ -148,7 +148,13 @@ typedef enum {
     FT_TT_FORMAT_BFP6_B = 4, /**< 832 B/tile; a DRAM format, expanded to Bfp8_b on the card */
     /** An IngotTT-coded Bfp8_b matmul weight (convert/ft_tt_ingottt.h): a FILE format only,
      *  expanded to Bfp8_b where it is read. Never a converter output. */
-    FT_TT_FORMAT_INGOTTT_E2 = 5
+    FT_TT_FORMAT_INGOTTT_E2 = 5,
+    /** NVFP4 experts kept as released (convert/ft_nvfp4.h): 576 B IN-orientation tiles of e2m1
+     *  codes + e4m3 group scales, decoded on the core. FTTW v4, layout FT_TT_LAYOUT_MATMUL_IN. */
+    FT_TT_FORMAT_NVFP4_IN = 6,
+    /** MXFP8 experts kept as released (convert/ft_mxfp8.h): 1024 B e4m3 tiles, each expert's
+     *  32 B-a-tile ue8m0 scales after its tiles (1056 B a tile in all). FTTW v4, layout IN. */
+    FT_TT_FORMAT_MXFP8 = 7
 } ft_tt_tensor_format;
 
 /** Which rung of the precision ladder to convert at. */
@@ -202,7 +208,8 @@ typedef enum {
 /** Roles a ledger can name; sized for per-role tables. */
 #define FT_TT_ROLE_COUNT 17
 
-/** Formats a directory entry can carry; sized for per-format tables. */
+/** Formats the GGUF converter's ledger can choose; sized for per-format tables. The release
+ *  formats (NVFP4_IN, MXFP8) come only from ft_tt_release_convert and are not counted. */
 #define FT_TT_FORMAT_COUNT 5
 
 /**

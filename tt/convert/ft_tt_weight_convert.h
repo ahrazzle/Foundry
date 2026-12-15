@@ -133,6 +133,17 @@
  */
 #define FT_TT_ARTIFACT_VERSION 3u
 
+/**
+ *   4  RELEASE FORMATS (convert/ft_tt_release_convert.h): entries of format
+ *      FT_TT_FORMAT_NVFP4_IN / FT_TT_FORMAT_MXFP8 in layout FT_TT_LAYOUT_MATMUL_IN, plus 1-D
+ *      fp32 per-expert scale tables. Written only by the release converter; the GGUF converter
+ *      still writes 3 or 2, so its artifacts stay byte-identical.
+ */
+#define FT_TT_ARTIFACT_VERSION_RELEASE 4u
+
+/** The newest artifact version a reader in this tree understands. */
+#define FT_TT_ARTIFACT_VERSION_MAX FT_TT_ARTIFACT_VERSION_RELEASE
+
 /** The version a file without expert stacks or Bfp6_b is written at (see above). */
 #define FT_TT_ARTIFACT_VERSION_DENSE 2u
 
@@ -142,7 +153,10 @@
 /** How a 2-D tensor's tiles are arranged. See the header note. */
 typedef enum {
     FT_TT_LAYOUT_SOURCE = 0,       /**< GGUF [out x in], row-major tile grid */
-    FT_TT_LAYOUT_MATMUL_NMAJOR = 1 /**< [in x out], column-major tile grid */
+    FT_TT_LAYOUT_MATMUL_NMAJOR = 1, /**< [in x out], column-major tile grid */
+    /** NOT transposed: tile (kt, nt) holds W[32nt + r][32kt + c] at row r, column c, so a face
+     *  row runs along K (one NVFP4 / MXFP8 scale group); same tile index nt * Kt + kt. FTTW v4. */
+    FT_TT_LAYOUT_MATMUL_IN = 2
 } ft_tt_tensor_layout;
 
 /**

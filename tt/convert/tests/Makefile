@@ -133,6 +133,11 @@ INGOTTT_TARGET  := $(BUILD)/test_ingottt
 NVFP4_SOURCES := $(CONVERT)/ft_bfp.c $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c $(TT)/ft_tt_tilize.c test_nvfp4.c
 NVFP4_TARGET  := $(BUILD)/test_nvfp4
 
+# Release safetensors -> FTTW v4 (plan 3.2); safetensors.c builds with its own flags.
+RELEASE_SOURCES := $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c $(CONVERT)/ft_tt_release_convert.c $(TT)/ft_tt_tilize.c \
+                   test_release_convert.c
+RELEASE_TARGET  := $(BUILD)/test_release_convert
+
 .PHONY: all check red clean bfp-reference bench format-map splice ingottt
 
 # ns a value of the block-float unpack (the CPU oracle's per-weight cost). Not part of check.
@@ -141,7 +146,7 @@ bench: | $(BUILD)
 	./$(BUILD)/bench_bfp_unpack
 
 all: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET)
+     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -181,13 +186,19 @@ $(INGOTTT_TARGET): $(INGOTTT_SOURCES) | $(BUILD)
 $(NVFP4_TARGET): $(NVFP4_SOURCES) | $(BUILD)
 	$(CC) $(CFLAGS) $(NVFP4_SOURCES) -o $@ $(LDLIBS)
 
+$(BUILD)/safetensors.o: $(TT)/../safetensors/safetensors.c | $(BUILD)
+	$(CC) -std=c11 -O2 -D_DEFAULT_SOURCE -c $< -o $@
+
+$(RELEASE_TARGET): $(RELEASE_SOURCES) $(BUILD)/safetensors.o | $(BUILD)
+	$(CC) $(CFLAGS) $(RELEASE_SOURCES) $(BUILD)/safetensors.o -o $@ $(LDLIBS)
+
 # Only the format-map pieces: a small build for a small disk.
 format-map: $(FORMAT_MAP_TARGET) $(ROUTE_TARGET)
 	./$(FORMAT_MAP_TARGET)
 	./$(ROUTE_TARGET)
 
 check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET)
+       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET)
 	./$(BFP_TARGET)
 	./$(BFP6_TARGET)
 	./$(SPLIT_TARGET)
@@ -199,10 +210,11 @@ check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARG
 	./$(ROUTE_TARGET)
 	./$(INGOTTT_TARGET)
 	./$(NVFP4_TARGET)
+	./$(RELEASE_TARGET)
 
 # Full rebuild, then run. Use this for every red/green pass.
 red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) \
-     $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET)
+     $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET)
 	-./$(BFP_TARGET)
 	-./$(CONVERT_TARGET)
 	-./$(MOE_TARGET)
@@ -212,6 +224,7 @@ red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMA
 	-./$(ROUTE_TARGET)
 	-./$(INGOTTT_TARGET)
 	-./$(NVFP4_TARGET)
+	-./$(RELEASE_TARGET)
 
 # Only the IngotTT pieces.
 ingottt: $(INGOTTT_TARGET)

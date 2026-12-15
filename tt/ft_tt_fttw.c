@@ -102,10 +102,10 @@ int ft_tt_fttw_open(const char *path, ft_tt_fttw *out_artifact)
     memcpy(&out_artifact->header, base, sizeof(out_artifact->header));
     if (out_artifact->header.magic != FT_TT_ARTIFACT_MAGIC ||
         out_artifact->header.version < FT_TT_ARTIFACT_VERSION_MIN ||
-        out_artifact->header.version > FT_TT_ARTIFACT_VERSION) {
+        out_artifact->header.version > FT_TT_ARTIFACT_VERSION_MAX) {
         ft_tt_log_error("fttw: %s magic 0x%08x version %u is not an FTTW v%u..v%u artifact", path,
                         out_artifact->header.magic, out_artifact->header.version,
-                        FT_TT_ARTIFACT_VERSION_MIN, FT_TT_ARTIFACT_VERSION);
+                        FT_TT_ARTIFACT_VERSION_MIN, FT_TT_ARTIFACT_VERSION_MAX);
         munmap((void *)base, (size_t)status.st_size);
         close(fd);
         return FT_TT_EINVAL;
@@ -193,6 +193,11 @@ const ft_tt_artifact_entry *ft_tt_fttw_find(const ft_tt_fttw *artifact, const ch
  *  format only — no unpacker reads it, so it has no L1 CB size in ft_tt_op_l1_layout.h. */
 #define FTTW_TILE_BYTES_BFP6_B 832u
 
+/** Release formats (convert/ft_nvfp4.h, convert/ft_mxfp8.h): DRAM formats decoded on the core.
+ *  MXFP8 counts its 32 B of scales into the tile, so the expert stride stays tiles x bytes. */
+#define FTTW_TILE_BYTES_NVFP4_IN 576u
+#define FTTW_TILE_BYTES_MXFP8 1056u
+
 uint32_t ft_tt_fttw_expert_count(const ft_tt_artifact_entry *entry)
 {
     if (!entry)
@@ -222,6 +227,10 @@ uint32_t ft_tt_fttw_tile_bytes(uint32_t format)
         return FT_TT_OP_TILE_BYTES_BFP4_B;
     case FT_TT_FORMAT_BFP6_B:
         return FTTW_TILE_BYTES_BFP6_B;
+    case FT_TT_FORMAT_NVFP4_IN:
+        return FTTW_TILE_BYTES_NVFP4_IN;
+    case FT_TT_FORMAT_MXFP8:
+        return FTTW_TILE_BYTES_MXFP8;
     default:
         return 0u;
     }
