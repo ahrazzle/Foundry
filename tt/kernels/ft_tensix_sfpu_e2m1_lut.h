@@ -10,8 +10,10 @@
  * {0, .25, .5, .75, 1, 1.25, 1.5, 1.75} -> {0, .5, 1, 1.5, 2, 3, 4, 6}, every product and sum exact.
  * Coefficients are LUT16 halves (SFPLUTFP32.md: exponent 31 reads as +0, exponent 0 is NOT zero):
  * L0 = L1-slopes {2, 2}, L1 = {4, 8}, L4 = intercepts {0, 0}, L5 = {-2, -8}; L2 / L6 (|x| >= 2) = 0.
- * The code 0x8 datum (e2m1 -0) unpacks as -Infinity (BFP sign + 0): this step leaves it to the caller
- * (it computes 0 * inf here). Raw instructions with explicit LRegs: nothing compiler-allocated is live.
+ * The code 0x8 datum (e2m1 -0) unpacks as -Infinity (BFP sign + 0; the LUT alone gives 0 x inf = NaN,
+ * measured 12-15). So x = max(x, -2) first (one SFPSWAP against a -2 in LReg7): -inf becomes -2, which
+ * lands in the |x| >= 2 piece (0 x 2 + 0) and keeps its sign: -0, the release value. Every other code is
+ * >= -1.75 and passes unchanged. Raw instructions with explicit LRegs: nothing compiler-allocated is live.
  * `FT_E2M1_LUT_RED` (a red build) puts 7 in place of the 8 slope, so codes 6 / 14 come out wrong.
  *
  * @status New 2026-12-15 (Inkling-2-Mini on p150, plan 0.2).
@@ -31,6 +33,9 @@
 #define FT_E2M1_LOADI_UPPER 8u  /* high 16 bits, low kept */
 #define FT_E2M1_LUT_MODE 7u     /* FP16 6-entry table 2 | sign retain (SFPLUTFP32.md) */
 #define FT_E2M1_LUT16_ZERO 0x7C00u
+#define FT_E2M1_LOADI_FLOATB 0u /* bf16 immediate */
+#define FT_E2M1_MINUS_TWO_BF16 0xC000u
+#define FT_E2M1_SWAP_MIN_MAX 1u /* VD = min, VC = max (SFPSWAP.md) */
 #ifdef FT_E2M1_LUT_RED
 #define FT_E2M1_LUT16_SLOPE_HI 0x4700u /* 7.0: the red */
 #else
@@ -43,7 +48,7 @@
         FT_BH_TTINSN_SFPLOADI((lreg), FT_E2M1_LOADI_UPPER, (hi));                              \
     } while (0)
 
-/** One face: the coefficients, then 8 x (load LReg3 <- Dst, LUT -> LReg7, store, advance). */
+/** One face: the coefficients, then 8 x (load LReg3 <- Dst, clamp, LUT -> LReg7, store, advance). */
 static FT_BH_INLINE void ft_sfpu_calculate_e2m1_lut(void)
 {
     int row;
@@ -57,6 +62,9 @@ static FT_BH_INLINE void ft_sfpu_calculate_e2m1_lut(void)
 #pragma GCC unroll 0
     for (row = 0; row < 8; row++) {
         FT_BH_TTINSN_SFPLOAD(3, 0, 7, 0);
+        FT_BH_TTINSN_SFPLOADI(7, FT_E2M1_LOADI_FLOATB, FT_E2M1_MINUS_TWO_BF16);
+        FT_BH_TTINSN_SFPSWAP(0, 3, 7, FT_E2M1_SWAP_MIN_MAX); /* LReg3 = max(x, -2) */
+        FT_BH_TTINSN(FT_BH_ENC_SFPNOP);
         FT_BH_TTINSN_SFPLUTFP32(7, FT_E2M1_LUT_MODE);
         FT_BH_TTINSN(FT_BH_ENC_SFPNOP); /* the MAD result is not readable the next cycle */
         FT_BH_TTINSN_SFPSTORE(7, 0, 7, 0);

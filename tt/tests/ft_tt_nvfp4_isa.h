@@ -17,7 +17,7 @@
  *   NVFP4   4 NVFP4_IN tiles (ft_nvfp4.h) unpacked as BFP4_B unchanged: +-mag/4 x 2^(S-127) with the
  *           tile's own e4m3 scale bytes S in the exponent slots (the "normal" half of route S-b).
  *   LUT     the CODES tiles after kernels/ft_tensix_sfpu_e2m1_lut.h: each code's e2m1 value
- *           {0, .5, 1, 1.5, 2, 3, 4, 6} with its sign (code 0x8, read as -Infinity, is reported only).
+ *           {0, .5, 1, 1.5, 2, 3, 4, 6} with its sign, code 0x8 (read as -Infinity) -> -0 by the step's clamp.
  *   FP8     1 Fp8_e4m3 tile (1024 B), datum k = byte k % 256 (each byte 4 times): the e4m3 value,
  *           subnormals included (MXFP8 experts hold 295,170 of them).
  *

@@ -130,8 +130,7 @@ uint32_t ft_tt_nvfp4_isa_expect(ft_tt_nvfp4_isa_set set, const void *input, uint
             double m = red == FT_TT_NVFP4_ISA_RED_LUT_SLOPE && (code & 6u) == 6u ? 7.0 * (code & 7u) / 4.0 - 8.0
                                                                                   : e2m1[code & 7u];
 
-            *gated = code != 8u;
-            return bits_of((code & 8u) ? -m : m, (code & 8u) != 0);
+            return bits_of((code & 8u) ? -m : m, (code & 8u) != 0); /* code 0x8: -0 (the clamp) */
         }
         double v = ldexp((code & 7u) / 4.0, (int)exponent - 127);
 
