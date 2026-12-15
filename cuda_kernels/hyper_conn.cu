@@ -60,6 +60,23 @@
 #define FC_HC_TILE_TOKENS 4       /* fc_hc_up_mix_*_nt4 */
 #define FC_HC_DOWN_TILE 8         /* fc_hc_down_nx_*: tokens per block */
 #define FC_HC_STAGE 1024          /* fc_hc_down_nx_*: Xn floats per token per stage */
+/* fc_hc_down_nx4_* (small batches): tokens per block, Xn floats per token per stage, the first
+ * weight round loaded before the stage (PRE), the next stage's Xn in registers (DB). Defaults =
+ * the fastest of 8 (bench_hc_nx, sm_37, lanes us): norm + this at n = 2 / 3 / 4 63.7 / 78.6 / 79.8
+ * vs 87.1 fused / 128.1 / 144.7 norm + nx; tile 4 was 25-45% slower at n = 2-4. Shared memory:
+ * TILE * STAGE floats, twice with DB (cuda/fc_cuda.c FC_HC_NX4_SHARED). */
+#ifndef FC_HC_NX4_TILE
+#define FC_HC_NX4_TILE 2
+#endif
+#ifndef FC_HC_NX4_STAGE
+#define FC_HC_NX4_STAGE 1024
+#endif
+#ifndef FC_HC_NX4_PRE
+#define FC_HC_NX4_PRE 1
+#endif
+#ifndef FC_HC_NX4_DB
+#define FC_HC_NX4_DB 1
+#endif
 #define FC_HC_ROWS 4              /* fc_hc_down_rx_*: [D;J] rows per warp */
 #define FC_HC_ROWS_TILE 16        /* fc_hc_down_rx_*: tokens per block */
 #define FC_HC_ROWS_STAGE 512      /* fc_hc_down_rx_*: Xn floats per token per stage */
@@ -94,7 +111,8 @@
  * (launch 2), 3 uses sigmoid instead of 2 * sigmoid for the combine weight (both combines),
  * 4 reads every Q8_0 chunk with the scale of the row's first block, 5 swaps the first two
  * FMAs of each chunk in the large-batch kernels (a rounding-only change), 6 gives each
- * lanes-layout chunk of a group the next round's scale. */
+ * lanes-layout chunk of a group the next round's scale, 7 sums the batched [D;J] (_nx, _nx4)
+ * lanes' partials in the other warp-tree order (rounding-only). */
 #ifndef FC_HC_RED
 #define FC_HC_RED 0
 #endif
@@ -678,39 +696,105 @@ extern "C" __global__ void fc_hc_norm(const float *X, const float *y, const floa
                    xs + hcd, e, hc, eps, 0, hcd);
 }
 
-/* Batched launch 1b. grid (row blocks, tiles of FC_HC_DOWN_TILE tokens); one warp per
- * [D;J] row. Xn arrives in stages of FC_HC_STAGE floats per token (shared: tile * stage
- * floats); hc*e is a multiple of the stage and the rows take 16-byte loads (host checks). */
+/* Launch 1b's weight loads for the first round of a stage, issued before the stage's Xn is in
+ * shared memory (fc_hc_row_partial's pre: a lanes group's codes in pre[0] and scales in pre[1],
+ * else the lane's first FC_HC_INFLIGHT chunks). The same bytes the row walk would load. */
 template <int WT>
+__device__ __forceinline__ void fc_hc_nx_pre(const unsigned char *row, int cols, uint4 *pre) {
+    if (WT == FC_HC_WT_Q8L) {
+        uint2 sc;
+        fc_hc_q8l_group(row, fc_hc_q8l_rounds(cols), &pre[0], &sc);
+        pre[1] = make_uint4(sc.x, sc.y, 0u, 0u);
+        return;
+    }
+    #pragma unroll
+    for (int u = 0; u < FC_HC_INFLIGHT; u++)
+        pre[u] = fc_hc_chunk_load<WT>(row, (threadIdx.x & 31) + 32 * u);
+}
+
+/* Batched launch 1b. grid (row blocks, tiles of TILE tokens); one warp per [D;J] row. Xn
+ * arrives in stages of STAGE floats per token (shared: tile * stage floats, twice with DB);
+ * hc*e is a multiple of the stage and the rows take 16-byte loads (host checks). PRE: each
+ * stage's first round of weight loads is issued before that stage's Xn is staged. DB: the next
+ * stage's Xn is loaded into registers while this stage is summed, then stored to the other
+ * buffer (one barrier per stage). Neither changes what is summed or in which order: a row's
+ * lane walks its chunks in fc_hc_row_partial's order, stage after stage (a stage is a whole
+ * number of 32-chunk rounds and of lanes groups), so every variant gives the same bits. */
+template <int WT, int TILE, int STAGE, int PRE, int DB>
 __device__ __forceinline__ void fc_hc_down_nx_body(const float *Xn, const unsigned char *w_down,
                                                    const unsigned char *w_inj, int row_stride,
                                                    float *lo, float *inj, int e, int hc, int lr,
                                                    int n) {
     float *sx = (float *)fc_hc_smem;
-    const int t0 = blockIdx.y * FC_HC_DOWN_TILE, nt = min(FC_HC_DOWN_TILE, n - t0);
+    const int t0 = blockIdx.y * TILE, nt = min(TILE, n - t0);
     const int hcd = hc * e, rows = lr + (w_inj ? hc : 0);
-    const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const unsigned char *wrow = fc_hc_down_row(w_down, w_inj, row_stride, r, lr);
-    float d[FC_HC_DOWN_TILE];
+    const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), live = r < rows;
+    const unsigned char *wrow = fc_hc_down_row(w_down, w_inj, row_stride, live ? r : 0, lr);
+    const int pre_ok = PRE && live && (WT == FC_HC_WT_Q8L || fc_hc_first_round_full<WT>(STAGE, 1));
+    float d[TILE];
     #pragma unroll
-    for (int t = 0; t < FC_HC_DOWN_TILE; t++)
+    for (int t = 0; t < TILE; t++)
         d[t] = 0.0f;
-    for (int k0 = 0; k0 < hcd; k0 += FC_HC_STAGE) {
-        __syncthreads();
-        for (int k = threadIdx.x; k < nt * FC_HC_STAGE; k += blockDim.x) {
-            const int t = k / FC_HC_STAGE, j = k % FC_HC_STAGE;
-            sx[k] = Xn[(size_t)(t0 + t) * hcd + k0 + j];
+    uint4 pre[FC_HC_INFLIGHT];
+    #pragma unroll
+    for (int u = 0; u < FC_HC_INFLIGHT; u++)
+        pre[u] = make_uint4(0u, 0u, 0u, 0u);
+    if (pre_ok)
+        fc_hc_nx_pre<WT>(wrow, STAGE, pre);
+    /* DB: thread k of 256 moves elements k, k + 256, ... of a tile * stage block */
+    enum { NQ = DB ? TILE * STAGE / 256 : 1 };
+    float xr[NQ];
+    if (DB) {
+        #pragma unroll
+        for (int q = 0; q < NQ; q++) {
+            const int k = threadIdx.x + 256 * q, t = k / STAGE;
+            if (t < nt)
+                sx[k] = Xn[(size_t)(t0 + t) * hcd + k % STAGE];
         }
-        __syncthreads();
-        if (r < rows)
-            fc_hc_row_partial<WT, FC_HC_DOWN_TILE>(wrow + fc_hc_row_offset<WT>(k0), sx, FC_HC_STAGE,
-                                                   FC_HC_STAGE, 1, nt, d, NULL, 0);
     }
-    if (r >= rows)
+    for (int k0 = 0, s = 0; k0 < hcd; k0 += STAGE, s++) {
+        const float *buf = sx + (DB ? (s & 1) * TILE * STAGE : 0);
+        const int more = k0 + STAGE < hcd;
+        __syncthreads();
+        if (DB) {
+            #pragma unroll
+            for (int q = 0; q < NQ; q++) {
+                const int k = threadIdx.x + 256 * q, t = k / STAGE;
+                xr[q] = more && t < nt ? Xn[(size_t)(t0 + t) * hcd + k0 + STAGE + k % STAGE] : 0.0f;
+            }
+        } else {
+            for (int k = threadIdx.x; k < nt * STAGE; k += blockDim.x) {
+                const int t = k / STAGE, j = k % STAGE;
+                sx[k] = Xn[(size_t)(t0 + t) * hcd + k0 + j];
+            }
+            __syncthreads();
+        }
+        if (live)
+            fc_hc_row_partial<WT, TILE>(wrow + fc_hc_row_offset<WT>(k0), buf, STAGE, STAGE, 1, nt,
+                                        d, PRE ? pre : NULL, pre_ok);
+        if (pre_ok && more)
+            fc_hc_nx_pre<WT>(wrow + fc_hc_row_offset<WT>(k0 + STAGE), STAGE, pre);
+        if (DB && more) {
+            float *nb = sx + ((s + 1) & 1) * TILE * STAGE;
+            #pragma unroll
+            for (int q = 0; q < NQ; q++) {
+                const int k = threadIdx.x + 256 * q;
+                if (k / STAGE < nt)
+                    nb[k] = xr[q];
+            }
+        }
+    }
+    if (!live)
         return;
     #pragma unroll
-    for (int t = 0; t < FC_HC_DOWN_TILE; t++) {
+    for (int t = 0; t < TILE; t++) {
+#if FC_HC_RED == 7   /* the warp tree in the other order: a rounding-only change */
+        float sum = d[t];
+        for (int o = 1; o < 32; o <<= 1)
+            sum += __shfl_xor(sum, o);
+#else
         const float sum = fc_hc_warp_sum(d[t]);
+#endif
         if (t < nt && (threadIdx.x & 31) == 0)
             fc_hc_store_row(sum, r, t0 + t, lr, hc, lo, inj);
     }
@@ -937,7 +1021,18 @@ __device__ __forceinline__ void fc_hc_up_mix_body(const float *lo, const float *
     extern "C" __global__ void NAME(const float *Xn, const unsigned char *w_down,           \
                                     const unsigned char *w_inj, int row_stride, float *lo,  \
                                     float *inj, int e, int hc, int lr, int n) {             \
-        fc_hc_down_nx_body<WT>(Xn, w_down, w_inj, row_stride, lo, inj, e, hc, lr, n);       \
+        fc_hc_down_nx_body<WT, FC_HC_DOWN_TILE, FC_HC_STAGE, 0, 0>(Xn, w_down, w_inj,        \
+                                                                  row_stride, lo, inj, e, hc, \
+                                                                  lr, n);                     \
+    }
+
+/* The small-batch [D;J] (tiles of FC_HC_NX4_TILE tokens): fc_hc_down_nx_*'s sums and bits. */
+#define FC_HC_DOWN_NX4_ENTRY(NAME, WT)                                                      \
+    extern "C" __global__ void NAME(const float *Xn, const unsigned char *w_down,           \
+                                    const unsigned char *w_inj, int row_stride, float *lo,  \
+                                    float *inj, int e, int hc, int lr, int n) {             \
+        fc_hc_down_nx_body<WT, FC_HC_NX4_TILE, FC_HC_NX4_STAGE, FC_HC_NX4_PRE, FC_HC_NX4_DB>( \
+            Xn, w_down, w_inj, row_stride, lo, inj, e, hc, lr, n);                          \
     }
 
 #define FC_HC_UP_ENTRY(NAME, WT, NT)                                                        \
@@ -982,6 +1077,8 @@ FC_HC_UP_T_ENTRY(fc_hc_up_mix_bf16_nt8, FC_HC_WT_BF16)
 FC_HC_UP_T_ENTRY(fc_hc_up_mix_q80_nt8, FC_HC_WT_Q80)
 FC_HC_DOWN_ENTRY(fc_hc_down_q8l, FC_HC_WT_Q8L)
 FC_HC_DOWN_NX_ENTRY(fc_hc_down_nx_q8l, FC_HC_WT_Q8L)
+FC_HC_DOWN_NX4_ENTRY(fc_hc_down_nx4_q80, FC_HC_WT_Q80)
+FC_HC_DOWN_NX4_ENTRY(fc_hc_down_nx4_q8l, FC_HC_WT_Q8L)
 FC_HC_UP_ENTRY(fc_hc_up_mix_q8l, FC_HC_WT_Q8L, 1)
 FC_HC_UP_ENTRY(fc_hc_up_mix_q8l_nt4, FC_HC_WT_Q8L, FC_HC_TILE_TOKENS)
 FC_HC_DOWN_RX_ENTRY(fc_hc_down_rx_q8l, FC_HC_WT_Q8L)

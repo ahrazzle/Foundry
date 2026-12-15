@@ -661,6 +661,7 @@ struct fc_cuda_ctx {
      * the mixer's second launch also by token tile [1 token, 4 tokens]. */
     CUfunction kern_hc_down[4];         /* by weight type: F32, BF16, Q8_0, Q8_0 lanes (optional) */
     CUfunction kern_hc_down_nx[4];      /* batches: after kern_hc_norm */
+    CUfunction kern_hc_down_nx4[4];     /* small batches (Q8_0, lanes; optional): after kern_hc_norm */
     CUfunction kern_hc_up_mix[4][2];
     CUfunction kern_hc_down_rx[4];      /* large batches: 4 rows per warp, 16-token tiles */
     CUfunction kern_hc_up_mix_t[4];     /* large batches: 8-token tiles, warp sums at once */
@@ -1471,20 +1472,24 @@ static void fc_ctx_load_kernels(fc_cuda_ctx *ctx)
         } else {   /* the Q8_0 weight variants: optional, absent from an older PTX */
             const char *q8_names[] = { "fc_hc_down_q80", "fc_hc_down_nx_q80",
                                        "fc_hc_up_mix_q80", "fc_hc_up_mix_q80_nt4",
-                                       "fc_hc_down_rx_q80", "fc_hc_up_mix_q80_nt8" };
+                                       "fc_hc_down_rx_q80", "fc_hc_up_mix_q80_nt8",
+                                       "fc_hc_down_nx4_q80" };
             CUfunction *q8_funcs[] = { &ctx->kern_hc_down[2], &ctx->kern_hc_down_nx[2],
                                        &ctx->kern_hc_up_mix[2][0], &ctx->kern_hc_up_mix[2][1],
-                                       &ctx->kern_hc_down_rx[2], &ctx->kern_hc_up_mix_t[2] };
-            for (int i = 0; i < 6; i++)
+                                       &ctx->kern_hc_down_rx[2], &ctx->kern_hc_up_mix_t[2],
+                                       &ctx->kern_hc_down_nx4[2] };
+            for (int i = 0; i < 7; i++)
                 if (p_cuModuleGetFunction(q8_funcs[i], ctx->mod_hc, q8_names[i]) != CUDA_SUCCESS)
                     *q8_funcs[i] = NULL;
             const char *q8l_names[] = { "fc_hc_down_q8l", "fc_hc_down_nx_q8l",
                                         "fc_hc_up_mix_q8l", "fc_hc_up_mix_q8l_nt4",
-                                        "fc_hc_down_rx_q8l", "fc_hc_up_mix_q8l_nt8" };
+                                        "fc_hc_down_rx_q8l", "fc_hc_up_mix_q8l_nt8",
+                                        "fc_hc_down_nx4_q8l" };
             CUfunction *q8l_funcs[] = { &ctx->kern_hc_down[3], &ctx->kern_hc_down_nx[3],
                                         &ctx->kern_hc_up_mix[3][0], &ctx->kern_hc_up_mix[3][1],
-                                        &ctx->kern_hc_down_rx[3], &ctx->kern_hc_up_mix_t[3] };
-            for (int i = 0; i < 6; i++)
+                                        &ctx->kern_hc_down_rx[3], &ctx->kern_hc_up_mix_t[3],
+                                        &ctx->kern_hc_down_nx4[3] };
+            for (int i = 0; i < 7; i++)
                 if (p_cuModuleGetFunction(q8l_funcs[i], ctx->mod_hc, q8l_names[i]) != CUDA_SUCCESS)
                     *q8l_funcs[i] = NULL;
         }
@@ -8388,6 +8393,10 @@ int fc_ple_apply_ctx(fc_cuda_ctx *ctx, const fc_ple_weights *w, fc_buffer *e, fc
 #define FC_HC_TILE_TOKENS 4     /* hyper_conn.cu FC_HC_TILE_TOKENS */
 #define FC_HC_DOWN_TILE 8       /* hyper_conn.cu FC_HC_DOWN_TILE */
 #define FC_HC_STAGE 1024        /* hyper_conn.cu FC_HC_STAGE */
+#define FC_HC_NX4_TILE 2        /* hyper_conn.cu FC_HC_NX4_TILE */
+#define FC_HC_NX4_STAGE 1024    /* hyper_conn.cu FC_HC_NX4_STAGE */
+#define FC_HC_NX4_SHARED (2 * FC_HC_NX4_TILE * FC_HC_NX4_STAGE * sizeof(float))   /* DB on */
+#define FC_HC_NX4_MAX 4         /* largest batch measured faster on nx4 (bench_hc_nx) */
 #define FC_HC_ROWS 4            /* hyper_conn.cu FC_HC_ROWS */
 #define FC_HC_ROWS_TILE 16      /* hyper_conn.cu FC_HC_ROWS_TILE */
 #define FC_HC_ROWS_STAGE 512    /* hyper_conn.cu FC_HC_ROWS_STAGE */
@@ -8576,13 +8585,17 @@ typedef struct {
     float eps;
 } fc_hc_args;
 
-/* Launch 1 for the whole batch: fused (small batches, or rows without vector loads), else the
- * norm then the token-tiled [D;J]. */
+/* Launch 1 for the whole batch: fused (one token, or rows without vector loads), else the norm
+ * then the token-tiled [D;J] (2-token tiles for Q8_0 / lanes n = 2..4). */
 static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t norm_shared)
 {
     const int rows = a->lr + (a->wj ? a->hc : 0);
     const unsigned row_blocks = (unsigned)((rows + FC_HC_WARPS - 1) / FC_HC_WARPS);
-    if (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0) {
+    /* Q8_0 / lanes n = 2..4: the norm then 2-token tiles (lanes us at n = 2 / 3 / 4: 63.7 / 78.6 /
+     * 79.8 vs 87.1 fused / 128.1 / 144.7 below; same sums, same bits) */
+    const int nx4 = wt >= 2 && ctx->kern_hc_down_nx4[wt] && a->n >= 2 && a->n <= FC_HC_NX4_MAX &&
+                    a->dvec && (a->hc * a->e) % FC_HC_NX4_STAGE == 0;
+    if (!nx4 && (a->n <= fc_hc_fused_max(wt) || !a->dvec || (a->hc * a->e) % FC_HC_STAGE != 0)) {
         void *args[] = { &a->X, &a->y, &a->injp, &a->Xo, &a->gamma, &a->wd, &a->wj, &a->ds,
                          &a->lo, &a->inj, &a->xn, &a->e, &a->hc, &a->lr, &a->eps, &a->dvec };
         return fc_hc_launch(ctx, ctx->kern_hc_down[wt], row_blocks, (unsigned)a->n,
@@ -8595,6 +8608,10 @@ static int fc_hc_launch_down(fc_cuda_ctx *ctx, int wt, fc_hc_args *a, size_t nor
     if (fc_hc_launch(ctx, ctx->kern_hc_norm, (unsigned)a->n, 1, norm_shared, nargs,
                      "hc_norm") != 0)
         return -1;
+    if (nx4)
+        return fc_hc_launch(ctx, ctx->kern_hc_down_nx4[wt], row_blocks,
+                            (unsigned)((a->n + FC_HC_NX4_TILE - 1) / FC_HC_NX4_TILE),
+                            FC_HC_NX4_SHARED, dargs, "hc_down_nx4");
     if (fc_hc_large_batch(a->n) && (a->hc * a->e) % FC_HC_ROWS_STAGE == 0) {
         const int groups = (rows + FC_HC_ROWS - 1) / FC_HC_ROWS;
         return fc_hc_launch(ctx, ctx->kern_hc_down_rx[wt],
