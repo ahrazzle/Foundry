@@ -277,7 +277,18 @@ static int write_expert_tensor(writer *w, const expert_tensor *t, ft_tt_release_
             rc = FT_TT_RELEASE_EFORMAT;
             goto done;
         }
-        rc = writer_bytes(w, buffer, (size_t)tiles * tile_bytes);
+        if (t->nvfp4) {
+            rc = writer_bytes(w, buffer, (size_t)tiles * tile_bytes);
+        } else { /* per tile column: its Kt data tiles, then their scales (ft_mxfp8.h) */
+            uint64_t kt_n = t->cols / TILE;
+
+            for (uint64_t nt = 0; nt < t->rows / TILE && rc == FT_TT_RELEASE_OK; nt++) {
+                rc = writer_bytes(w, buffer + nt * kt_n * FT_MXFP8_TILE_DATA_BYTES, (size_t)kt_n * FT_MXFP8_TILE_DATA_BYTES);
+                if (rc == FT_TT_RELEASE_OK)
+                    rc = writer_bytes(w, buffer + tiles * FT_MXFP8_TILE_DATA_BYTES + nt * kt_n * FT_MXFP8_TILE_SCALE_BYTES,
+                                      (size_t)kt_n * FT_MXFP8_TILE_SCALE_BYTES);
+            }
+        }
         if (rc != FT_TT_RELEASE_OK)
             goto done;
         release_pages(wx, expert_w_bytes(t));
@@ -507,11 +518,12 @@ static void verify_experts(const definition_tables *d, const expert_tensor *t, c
                     uint64_t tile = nt * kt_n + kt;
 
                     for (uint32_t c = 0; c < TILE; c++) {
+                        const unsigned char *column = expert + nt * ft_mxfp8_column_bytes(kt_n);
                         float got = t->nvfp4
                                         ? ft_nvfp4_tile_value(expert + tile * FT_NVFP4_TILE_BYTES, r, c)
-                                        : ft_mxfp8_value(expert[tile * FT_MXFP8_TILE_DATA_BYTES + ft_tt_tile_face_index(r, c)],
-                                                         expert[tiles * FT_MXFP8_TILE_DATA_BYTES +
-                                                                tile * FT_MXFP8_TILE_SCALE_BYTES + r]);
+                                        : ft_mxfp8_value(column[kt * FT_MXFP8_TILE_DATA_BYTES + ft_tt_tile_face_index(r, c)],
+                                                         column[kt_n * FT_MXFP8_TILE_DATA_BYTES +
+                                                                kt * FT_MXFP8_TILE_SCALE_BYTES + r]);
 
                         report->value_mismatches += float_bits(got) != release_value_bits(d, t, x, src, kt * TILE + c);
                         report->values_checked++;

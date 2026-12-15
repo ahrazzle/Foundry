@@ -236,7 +236,7 @@ int main(void)
 
         r = verify_with_flip(file, bytes, nv->data_offset + 600u);
         check(r.value_mismatches > 0, "RED: a flipped NVFP4 tile byte is found");
-        r = verify_with_flip(file, bytes, mx->data_offset + 4u * 1024u + 3u);
+        r = verify_with_flip(file, bytes, mx->data_offset + 2u * 1024u + 3u); /* column 0's scales */
         check(r.value_mismatches > 0, "RED: a flipped MXFP8 scale byte is found");
         r = verify_with_flip(file, bytes, tt->data_offset + 2u);
         check(r.t_mismatches > 0, "RED: a flipped T byte is found");

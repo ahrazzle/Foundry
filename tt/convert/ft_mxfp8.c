@@ -29,6 +29,11 @@ uint64_t ft_mxfp8_expert_bytes(uint64_t rows, uint64_t cols)
     return (rows / TILE_SIDE) * (cols / TILE_SIDE) * (FT_MXFP8_TILE_DATA_BYTES + FT_MXFP8_TILE_SCALE_BYTES);
 }
 
+uint64_t ft_mxfp8_column_bytes(uint64_t kt)
+{
+    return kt * (FT_MXFP8_TILE_DATA_BYTES + FT_MXFP8_TILE_SCALE_BYTES);
+}
+
 static int e4m3_is_nan(uint8_t byte)
 {
     return (byte & 0x7fu) == 0x7fu;

@@ -17,14 +17,15 @@
  * aligned on the card:
  *   data    1024 B a tile, face-ordered (ft_tt_tilize.h), the e4m3 bytes unchanged
  *   scales  32 B a tile, scale of tile row r at byte r, the ue8m0 bytes unchanged
- * An expert stack stores each expert's data tiles, then that expert's scale bytes
- * (ft_mxfp8_expert_bytes()).
+ * An artifact (convert/ft_tt_release_convert.h) groups them per TILE COLUMN: column nt's Kt data
+ * tiles, then their Kt x 32 scale bytes (ft_mxfp8_column_bytes()), so a column starts at
+ * nt x Kt x 1056 and stays 64-byte aligned for an even Kt; an expert is Nt such columns.
  *
  * EXACT IN BF16 when in range: an e4m3 value has at most 4 significant bits. A value whose
  * magnitude is nonzero and below 2^-126 (a bf16 subnormal, flushed by the card) or above the
  * bf16 maximum is refused (FT_MXFP8_ERANGE) rather than rounded.
  *
- * @status New 2026-12-15 (Inkling-2-Mini on p150, plan 0.1). Pinned by tests/test_mxfp8.c.
+ * @status New 2026-12-15 (Inkling-2-Mini on p150, plan 0.1). Pinned by tests/test_nvfp4.c.
  * @issues None
  * @todo None
  */
@@ -50,8 +51,11 @@ enum {
     FT_MXFP8_ERANGE = -22 /**< a value outside the bf16 normal range */
 };
 
-/** Bytes one expert's (rows x cols) tiles take: data tiles then scales. */
+/** Bytes one expert's (rows x cols) tiles take, scales included. */
 uint64_t ft_mxfp8_expert_bytes(uint64_t rows, uint64_t cols);
+
+/** Bytes of one tile column of `kt` tiles in an artifact: data tiles, then their scales. */
+uint64_t ft_mxfp8_column_bytes(uint64_t kt);
 
 /**
  * Pack one matrix into MXFP8 tiles.
