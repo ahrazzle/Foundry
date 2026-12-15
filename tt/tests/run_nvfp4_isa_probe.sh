@@ -37,6 +37,10 @@ build () { # name input-tile-bytes
 }
 build bfp4 576
 build fp8 1024
+# ft_tt_core's health probe runs its own vector_add triad (the builder's default program).
+rm -rf "$PROG/vector_add"
+bash "$FD/tt/build_tensix_program.sh" "$K/vector_add_reader.c" "$K/vector_add_compute.c" "$K/vector_add_writer.c" \
+  "$PROG/vector_add" > "$OUT/build_vector_add.log" 2>&1 || stop "VECTOR_ADD BUILD FAILED"
 for f in fw_brisc.elf fw_ncrisc.elf fw_trisc0.elf fw_trisc1.elf fw_trisc2.elf; do
   cmp -s "$PROG/nvisa_bfp4/$f" "$PROG/nvisa_fp8/$f" || say "FIRMWARE DIFFERS: $f"
 done
@@ -47,14 +51,16 @@ cd "$FD/tt/tests" && rm -rf build-nvfp4isa && make -f Makefile.nvfp4isa model > 
 say "host model rc=$? $(tail -1 "$OUT/model.txt")"
 make -C "$FD/tt/tools" PHASE1B=1 -j2 > "$OUT/tools.log" 2>&1 || stop "TOOLS DID NOT BUILD"
 
-export FT_TT_FIRMWARE_DIR=$PROG/nvisa_bfp4   # ft_tt_core boots its probe on this firmware
-FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv > "$OUT/cores_before.txt" 2>&1
+VA="--program $PROG/vector_add --i-know-this-must-be-a-vector-add-triad"
+# shellcheck disable=SC2086
+FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_before.txt" 2>&1
 say "cores before: $(grep -a '^probe:' "$OUT/cores_before.txt" | tail -1)"
-FT_TT_DRIVER=udrv FT_TT_PROGRAM_DIR=$PROG FT_TT_TENSIX_INDEX=$CORE_INDEX \
+FT_TT_DRIVER=udrv FT_TT_FIRMWARE_DIR=$PROG/nvisa_bfp4 FT_TT_PROGRAM_DIR=$PROG FT_TT_TENSIX_INDEX=$CORE_INDEX \
   timeout 900 ./build-nvfp4isa/test_nvfp4_isa_card > "$OUT/probe.txt" 2>&1
 say "probe rc=$?"
 grep -a "ok \|FAIL\|FACT" "$OUT/probe.txt" | cut -c1-240 | sed 's/^/   /' >> "$RES"
-FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv > "$OUT/cores_after.txt" 2>&1
+# shellcheck disable=SC2086
+FT_TT_DRIVER=udrv "$T" probe "$PROBE_CORES" --write --driver udrv $VA > "$OUT/cores_after.txt" 2>&1
 say "cores after: $(grep -a '^probe:' "$OUT/cores_after.txt" | tail -1)"
 FT_TT_DRIVER=udrv "$T" status all --driver udrv > "$OUT/status_after.txt" 2>&1
 say "status all: $(tail -3 "$OUT/status_after.txt" | tr '\n' ' ')"
