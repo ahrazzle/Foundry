@@ -24,6 +24,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,7 +37,12 @@ enum {
     FT_GGUF_WRITE_ENOMEM = -3
 };
 
-/** One tensor to write. `data` is read once, sequentially; it may be an mmap. */
+/**
+ * One tensor to write. `data` is read once, sequentially; it may be an mmap. A tensor whose
+ * bytes do not exist anywhere yet (a repack streamed one expert at a time) leaves `data` NULL
+ * and sets `fill`: it is called once, in tensor order, and must write exactly `byte_count`
+ * bytes to `out` (checked), returning 0, or -1 to fail the write.
+ */
 typedef struct {
     const char *name;
     uint32_t n_dims;
@@ -44,6 +50,8 @@ typedef struct {
     uint32_t ggml_type;
     const void *data;
     uint64_t byte_count;
+    int (*fill)(void *user, FILE *out);
+    void *user;
 } ft_gguf_write_tensor;
 
 /** A growable key/value section, in GGUF's own encoding. */

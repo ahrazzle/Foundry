@@ -32,6 +32,8 @@ extern "C" {
 #define FT_GGML_Q4_K_BLOCK_BYTES 144
 #define FT_GGML_Q5_K_BLOCK_BYTES 176
 #define FT_GGML_Q6_K_BLOCK_BYTES 210
+#define FT_GGML_NVFP4_BLOCK 64
+#define FT_GGML_NVFP4_BLOCK_BYTES 36
 
 /**
  * On-disk byte size of `elements` values of `ggml_type`.
@@ -39,7 +41,8 @@ extern "C" {
  * @param ggml_type GGML type id
  * @param elements  element count
  * @return          byte count; 0 for an unknown type, for zero elements, or when a
- *                  block type's count is not a whole number of blocks
+ *                  block type's count is not a whole number of blocks. NVFP4 is sized
+ *                  (so a GGUF holding it maps) but not decoded (ft_gguf_type_supported).
  *
  * Thread-safe: yes
  * Reentrant:   yes

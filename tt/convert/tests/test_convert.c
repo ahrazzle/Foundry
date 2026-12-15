@@ -1373,7 +1373,8 @@ static int write_gguf_with_type(const char *path, uint32_t ggml_type)
  *
  * Every IQ type, the legacy Q4_0/Q4_1/Q5_0/Q5_1 family, Q8_1, Q8_K, MXFP4,
  * NVFP4 and the TQ ternary formats are still refused, and it matters that the
- * list below keeps naming them — a refusal that says "?" sends the reader to
+ * list below keeps naming them. NVFP4 alone is SIZED (so a release-exact GGUF holding it
+ * maps, ft_tt_release_gguf.h) and refused per tensor at conversion (EUNSUPPORTED) — a refusal that says "?" sends the reader to
  * the source for something the tool already knew.
  */
 static void test_unreadable_formats_are_named_and_refused(void)
@@ -1404,14 +1405,14 @@ static void test_unreadable_formats_are_named_and_refused(void)
         if (ft_gguf_type_supported(CASES[i].type) == (CASES[i].readable ? 1 : 0))
             classified++;
         /* An unreadable type must size to 0 — that zero is what trips the
-         * refusal in ft_gguf_map.c. A readable one must not. */
-        if ((ft_gguf_type_bytes(CASES[i].type, 256) != 0) == (CASES[i].readable != 0))
+         * refusal in ft_gguf_map.c. A readable one must not. NVFP4 is sized, not read. */
+        if ((ft_gguf_type_bytes(CASES[i].type, 256) != 0) == (CASES[i].readable != 0 || CASES[i].type == 40u))
             sized++;
     }
 
     check_u64((uint64_t)named, (uint64_t)case_count, "type numbers that name themselves");
     check_u64((uint64_t)classified, (uint64_t)case_count, "types classified readable/not correctly");
-    check_u64((uint64_t)sized, (uint64_t)case_count, "unreadable types size to zero, readable ones do not");
+    check_u64((uint64_t)sized, (uint64_t)case_count, "unreadable types size to zero (NVFP4 sized), readable ones do not");
     check(strcmp(ft_gguf_type_name(0xDEADu), "?") == 0, "a type number nobody has heard of is still '?'");
 
     /* BF16 is what a modern "unquantized" GGUF release ships as, and it is NOT
