@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# nvfp4_isa_fp8.cbtable
+#   NVFP4 card ISA probe (Inkling p150 plan 0.2; tests/test_nvfp4_isa_card.c): an Fp8_e4m3 tile (cb 1) unpacked,
+#   copied through an fp32 Dst and packed Float32 (cb 16): the MXFP8 experts' datum unpack, value for value.
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  1  Fp8_e4m3  32 32 16 4
+cb 16  Float32   32 32 16 4

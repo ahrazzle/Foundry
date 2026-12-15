@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# Inkling-2-Mini on p150, plan 0.2 (G0): the NVFP4 / MXFP8 card ISA probe (ft_tt_nvfp4_isa.h).
+#
+#   make -f Makefile.nvfp4isa model && ./build-nvfp4isa/test_nvfp4_isa_model     (no card; reds in)
+#   make -f Makefile.nvfp4isa PHASE1B=1 card                                     (on the card host)
+#
+# The card binary is run by run_nvfp4_isa_probe.sh, which builds its two program directories and
+# probes the cores before and after.
+
+CC      ?= cc
+SRC_DIR := ..
+
+include hardware_session_sources.mk
+CONVERT := ../convert
+BUILD   := build-nvfp4isa
+
+CFLAGS  := -std=c99 -O1 -g \
+           -Wall -Wextra -Werror -pedantic \
+           -Wshadow -Wconversion -Wstrict-prototypes -Wformat=2 \
+           -fstack-protector-strong \
+           -I$(SRC_DIR)
+LDLIBS  := -lm
+
+ifdef PHASE1B
+CFLAGS += -DFT_TT_PHASE1B_NOC_ENABLED
+endif
+
+BACKEND := $(SRC_DIR)/ft_tt_kmd.c \
+           $(SRC_DIR)/ft_tt_arch.c \
+           $(SRC_DIR)/ft_tt_arch_blackhole.c \
+           $(SRC_DIR)/ft_tt_device.c \
+           $(SRC_DIR)/ft_tt_tlb.c \
+           $(SRC_DIR)/ft_tt_arc_telemetry.c \
+           $(SRC_DIR)/ft_tt_coord.c \
+           $(SRC_DIR)/ft_tt_noc.c \
+           $(SRC_DIR)/ft_tt_buffer.c \
+           $(SRC_DIR)/ft_tt_elf.c \
+           $(SRC_DIR)/ft_tt_kernel_blob.c \
+           $(SRC_DIR)/ft_tt_tensix_claim.c \
+           $(SRC_DIR)/ft_tt_launch.c \
+           $(SRC_DIR)/ft_tt_tilize.c \
+           $(SRC_DIR)/ft_tt_op_dispatch.c
+
+PROBE_SRC := ft_tt_nvfp4_isa.c $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_bfp.c
+SUPPORT := ft_tt_test_report.c $(HARDWARE_SESSION_SOURCES) ft_tt_program_directory.c
+
+.PHONY: model card red clean
+
+model: $(BUILD)/test_nvfp4_isa_model
+card: $(BUILD)/test_nvfp4_isa_card
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/test_nvfp4_isa_model: test_nvfp4_isa_model.c ft_tt_nvfp4_isa.h $(PROBE_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(PROBE_SRC) ft_tt_test_report.c $(SRC_DIR)/ft_tt_tilize.c $(LDLIBS)
+
+# Whole-program link; `red` rebuilds from scratch (GNU make 3.81's one-second mtime trap).
+$(BUILD)/test_nvfp4_isa_card: test_nvfp4_isa_card.c ft_tt_nvfp4_isa.h $(PROBE_SRC) $(BACKEND) $(SUPPORT) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< $(sort $(PROBE_SRC) $(BACKEND) $(SUPPORT)) $(LDLIBS)
+
+red: clean model
+	./$(BUILD)/test_nvfp4_isa_model
+
+clean:
+	rm -rf $(BUILD)
