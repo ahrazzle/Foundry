@@ -65,24 +65,27 @@ static void definition(ft_tt_nvfp4_isa_set set, const unsigned char *in, uint32_
 
 int main(void)
 {
-    static const char *names[4] = {"codes (all 16 at every nibble position, E = 127)", "scales (2^(S-127), all 256 S)",
-                                   "NVFP4_IN tiles unpacked as BFP4_B", "Fp8_e4m3 (all 256 bytes)"};
-    static const ft_tt_nvfp4_isa_red reds[4] = {FT_TT_NVFP4_ISA_RED_NIBBLE_ORDER, FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1,
-                                                FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1, FT_TT_NVFP4_ISA_RED_SUBNORMAL_FLUSH};
+    static const char *names[5] = {"codes (all 16 at every nibble position, E = 127)", "scales (2^(S-127), all 256 S)",
+                                   "NVFP4_IN tiles unpacked as BFP4_B", "Fp8_e4m3 (all 256 bytes)",
+                                   "e2m1 SFPLUTFP32 (the definition only)"};
+    static const ft_tt_nvfp4_isa_red reds[5] = {FT_TT_NVFP4_ISA_RED_NIBBLE_ORDER, FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1,
+                                                FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1, FT_TT_NVFP4_ISA_RED_SUBNORMAL_FLUSH,
+                                                FT_TT_NVFP4_ISA_RED_LUT_SLOPE};
     unsigned char in[FT_TT_NVFP4_ISA_BFP4_TILES * FT_TT_NVFP4_ISA_BFP4_TILE_BYTES];
     uint32_t card[FT_TT_NVFP4_ISA_BFP4_TILES * FT_TT_NVFP4_ISA_TILE_VALUES];
 
-    for (int s = 0; s < 4; s++) {
+    for (int s = 0; s < 5; s++) {
         const ft_tt_nvfp4_isa_set set = (ft_tt_nvfp4_isa_set)s;
         uint32_t codec_bad, red_bad, perfect_bad;
 
         ft_tt_test_check_fmt("input built", ft_tt_nvfp4_isa_input(set, in) == 0, "%s", names[s]);
-        codec_decode(set, in, card);
+        codec_decode(set == FT_TT_NVFP4_ISA_LUT ? FT_TT_NVFP4_ISA_CODES : set, in, card);
         if (set != FT_TT_NVFP4_ISA_FP8)
             for (uint32_t i = 0; i < ft_tt_nvfp4_isa_tiles(set) * FT_TT_NVFP4_ISA_TILE_VALUES; i++)
                 if (card[i] == 0x80000000u) /* the host codec's -0 for sign + 0: the ISA's -Infinity */
                     card[i] = 0xff800000u;
-        codec_bad = ft_tt_nvfp4_isa_mismatches(set, in, card, FT_TT_NVFP4_ISA_RED_NONE);
+        codec_bad = ft_tt_nvfp4_isa_mismatches(set == FT_TT_NVFP4_ISA_LUT ? FT_TT_NVFP4_ISA_CODES : set, in, card,
+                                               FT_TT_NVFP4_ISA_RED_NONE);
         ft_tt_test_check_fmt("expectation == the codec's decode", codec_bad == 0u, "%s: %u differ", names[s], codec_bad);
         definition(set, in, card);
         perfect_bad = ft_tt_nvfp4_isa_mismatches(set, in, card, FT_TT_NVFP4_ISA_RED_NONE);

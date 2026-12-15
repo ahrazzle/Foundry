@@ -16,6 +16,8 @@
  *           S = 64t + b: 2^(S-127) for all 256 bytes (the scale tile of route S-a).
  *   NVFP4   4 NVFP4_IN tiles (ft_nvfp4.h) unpacked as BFP4_B unchanged: +-mag/4 x 2^(S-127) with the
  *           tile's own e4m3 scale bytes S in the exponent slots (the "normal" half of route S-b).
+ *   LUT     the CODES tiles after kernels/ft_tensix_sfpu_e2m1_lut.h: each code's e2m1 value
+ *           {0, .5, 1, 1.5, 2, 3, 4, 6} with its sign (code 0x8, read as -Infinity, is reported only).
  *   FP8     1 Fp8_e4m3 tile (1024 B), datum k = byte k % 256 (each byte 4 times): the e4m3 value,
  *           subnormals included (MXFP8 experts hold 295,170 of them).
  *
@@ -43,14 +45,16 @@ typedef enum ft_tt_nvfp4_isa_set {
     FT_TT_NVFP4_ISA_CODES = 0,
     FT_TT_NVFP4_ISA_SCALES = 1,
     FT_TT_NVFP4_ISA_NVFP4 = 2,
-    FT_TT_NVFP4_ISA_FP8 = 3
+    FT_TT_NVFP4_ISA_FP8 = 3,
+    FT_TT_NVFP4_ISA_LUT = 4 /**< the CODES tiles through the e2m1 SFPLUTFP32 step: the e2m1 value */
 } ft_tt_nvfp4_isa_set;
 
 typedef enum ft_tt_nvfp4_isa_red {
     FT_TT_NVFP4_ISA_RED_NONE = 0,
     FT_TT_NVFP4_ISA_RED_NIBBLE_ORDER = 1, /**< codes: high nibble first */
     FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1 = 2, /**< scales / nvfp4: S + 1 */
-    FT_TT_NVFP4_ISA_RED_SUBNORMAL_FLUSH = 3  /**< fp8: e4m3 subnormals as 0 */
+    FT_TT_NVFP4_ISA_RED_SUBNORMAL_FLUSH = 3, /**< fp8: e4m3 subnormals as 0 */
+    FT_TT_NVFP4_ISA_RED_LUT_SLOPE = 4        /**< lut: 7x - 8 for the [1.5, 2) piece */
 } ft_tt_nvfp4_isa_red;
 
 /** Bytes of the set's input tiles. */

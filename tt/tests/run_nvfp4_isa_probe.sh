@@ -25,18 +25,21 @@ say () { echo "$@" >> "$RES"; }
 stop () { say "$@"; say ALLDONE; exit 1; }
 say "=== NVFP4 ISA probe (plan 0.2)  $(date -Is)"
 
-build () { # name input-tile-bytes
+build () { # name input-tile-bytes cbtable compute-kernel [defines]
   rm -rf "$PROG/nvisa_$1"
-  RELOCATE_KERNEL_TEXT=1 READER_CTARGS=1,$2 COMPUTE_CTARGS=1,16 WRITER_CTARGS=16,4096 \
-    CB_TABLE=$K/cb_tables/nvfp4_isa_$1.cbtable \
-    bash "$FD/tt/build_tensix_program.sh" "$K/bfp6_sfpu_floor_reader.c" "$K/bfp6_sfpu_floor_compute.c" \
+  RELOCATE_KERNEL_TEXT=1 READER_CTARGS=1,$2 COMPUTE_CTARGS=1,16 WRITER_CTARGS=16,4096 KERNEL_DEFINES="${5:-}" \
+    CB_TABLE=$K/cb_tables/nvfp4_isa_$3.cbtable \
+    bash "$FD/tt/build_tensix_program.sh" "$K/bfp6_sfpu_floor_reader.c" "$K/$4" \
     "$K/bfp_split_matmul_writer.c" "$PROG/nvisa_$1" > "$OUT/build_$1.log" 2>&1
   local rc=$?
   say "program nvisa_$1 rc=$rc $(ls "$PROG/nvisa_$1"/*.elf 2>/dev/null | wc -l) elf"
   [ $rc = 0 ] || { tail -8 "$OUT/build_$1.log" | sed 's/^/   /' >> "$RES"; stop "PROGRAM BUILD FAILED"; }
 }
-build bfp4 576
-build fp8 1024
+build bfp4 576 bfp4 bfp6_sfpu_floor_compute.c
+build fp8 1024 fp8 bfp6_sfpu_floor_compute.c
+build lut 576 bfp4 nvfp4_isa_lut_compute.c
+build lutred 576 bfp4 nvfp4_isa_lut_compute.c -DFT_E2M1_LUT_RED
+cmp -s "$PROG/nvisa_lut/trisc1.elf" "$PROG/nvisa_lutred/trisc1.elf" && stop "RED BUILD IDENTICAL TO THE REAL ONE"
 # ft_tt_core's health probe runs its own vector_add triad (the builder's default program).
 rm -rf "$PROG/vector_add"
 bash "$FD/tt/build_tensix_program.sh" "$K/vector_add_reader.c" "$K/vector_add_compute.c" "$K/vector_add_writer.c" \

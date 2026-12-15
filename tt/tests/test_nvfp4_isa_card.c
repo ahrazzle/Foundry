@@ -8,18 +8,19 @@
  *   - codes:  all 16 e2m1 codes at every nibble position of a BFP4_B tile under E = 127
  *   - scales: the constant-1.0 BFP4_B tile with exponent S, all 256 S (route S-a's scale tile)
  *   - nvfp4:  real NVFP4_IN tiles unpacked unchanged (route S-b's "normal" unpack)
+ *   - lut:    the codes through the e2m1 SFPLUTFP32 step (ft_tensix_sfpu_e2m1_lut.h), and its red build
  *   - fp8:    all 256 Fp8_e4m3 bytes (MXFP8's datums, subnormals included)
  *   GATE: every gated element's bits == the definition. RED, in the same run: the card's output scored
  *   against a deliberately wrong expectation (nibble order / exponent + 1 / subnormal flush) DIFFERS.
  *   FACTS: the card's value of each code, the S and fp8 bytes it gets wrong, -0, NaN and the extremes.
  *
  * Environment: FT_TT_TENSIX_INDEX (default 75), FT_TT_FIRMWARE_DIR (one program directory),
- * FT_TT_PROGRAM_DIR (holds nvisa_bfp4, nvisa_fp8). Built by Makefile.nvfp4isa; programs and the core
+ * FT_TT_PROGRAM_DIR (holds nvisa_bfp4, nvisa_lut, nvisa_lutred, nvisa_fp8). Built by Makefile.nvfp4isa; programs and the core
  * probes by run_nvfp4_isa_probe.sh.
  *
  * @status New 2026-12-15 (Inkling-2-Mini on p150, plan 0.2).
- * @issues Covers the unpack facts only; the forced shared exponent, SFPLUTFP32, ELWMUL fp8 x Bfp and
- *         the SrcA-transpose matmul are the next probes (plan 0.2, spec §14).
+ * @issues Not yet covered: the forced shared exponent (its Blackhole config address is not in the public ISA
+ *         pages), ELWMUL fp8 x Bfp and the SrcA-transpose matmul (plan 0.2, spec §14).
  * @todo None
  */
 
@@ -173,8 +174,12 @@ static void facts_fp8(const unsigned char *in, const uint32_t *card)
     ft_tt_test_step("FACT fp8: %u of 254 non-NaN bytes differ from the e4m3 value", wrong);
 }
 
+/**
+ * One set through one program. `red_program`: the program is a red build (a code mutation), so its
+ * output must DIFFER from the definition and EQUAL the red expectation instead.
+ */
 static void stage(probe_context *c, ft_tt_nvfp4_isa_set set, const char *program_name, ft_tt_nvfp4_isa_red red,
-                  const char *what)
+                  const char *what, int red_program)
 {
     const uint32_t tiles = ft_tt_nvfp4_isa_tiles(set);
     const size_t in_bytes = ft_tt_nvfp4_isa_input_bytes(set);
@@ -199,6 +204,13 @@ static void stage(probe_context *c, ft_tt_nvfp4_isa_set set, const char *program
         bad = ft_tt_nvfp4_isa_mismatches(set, in, card, FT_TT_NVFP4_ISA_RED_NONE);
         red_bad = ft_tt_nvfp4_isa_mismatches(set, in, card, red);
     }
+    if (red_program) {
+        ft_tt_test_check_fmt("RED BUILD: card values DIFFER from the definition", rc == FT_TT_OK && bad > 0u,
+                             "%s: %u differ (%s)", what, bad, ft_tt_error_string(rc));
+        ft_tt_test_check_fmt("RED BUILD: ... and equal the mutation's values", rc == FT_TT_OK && red_bad == 0u,
+                             "%s: %u differ", what, red_bad);
+        goto release;
+    }
     ft_tt_test_check_fmt("GATE: card values == the definition", rc == FT_TT_OK && bad == 0u, "%s: %u of %u differ (%s)",
                          what, bad, tiles * FT_TT_NVFP4_ISA_TILE_VALUES, ft_tt_error_string(rc));
     ft_tt_test_check_fmt("RED: the same output against a wrong expectation DIFFERS", rc == FT_TT_OK && red_bad > 0u,
@@ -210,7 +222,10 @@ static void stage(probe_context *c, ft_tt_nvfp4_isa_set set, const char *program
             facts_scales(in, card);
         if (set == FT_TT_NVFP4_ISA_FP8)
             facts_fp8(in, card);
+        if (set == FT_TT_NVFP4_ISA_LUT)
+            facts_codes(in, card);
     }
+release:
     ft_tt_program_directory_release(&program);
 done:
     free(in);
@@ -241,10 +256,12 @@ int main(void)
     ft_tt_test_check_fmt("Tensix claimed, firmware up", rc == FT_TT_OK, "index %u at (%u,%u): %s", index, c.x, c.y,
                          ft_tt_error_string(rc));
     if (rc == FT_TT_OK) {
-        stage(&c, FT_TT_NVFP4_ISA_CODES, "nvisa_bfp4", FT_TT_NVFP4_ISA_RED_NIBBLE_ORDER, "codes (BFP4_B, E = 127)");
-        stage(&c, FT_TT_NVFP4_ISA_SCALES, "nvisa_bfp4", FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1, "scales (2^(S-127))");
-        stage(&c, FT_TT_NVFP4_ISA_NVFP4, "nvisa_bfp4", FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1, "NVFP4_IN as BFP4_B");
-        stage(&c, FT_TT_NVFP4_ISA_FP8, "nvisa_fp8", FT_TT_NVFP4_ISA_RED_SUBNORMAL_FLUSH, "Fp8_e4m3 (256 bytes)");
+        stage(&c, FT_TT_NVFP4_ISA_CODES, "nvisa_bfp4", FT_TT_NVFP4_ISA_RED_NIBBLE_ORDER, "codes (BFP4_B, E = 127)", 0);
+        stage(&c, FT_TT_NVFP4_ISA_SCALES, "nvisa_bfp4", FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1, "scales (2^(S-127))", 0);
+        stage(&c, FT_TT_NVFP4_ISA_NVFP4, "nvisa_bfp4", FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1, "NVFP4_IN as BFP4_B", 0);
+        stage(&c, FT_TT_NVFP4_ISA_LUT, "nvisa_lut", FT_TT_NVFP4_ISA_RED_LUT_SLOPE, "e2m1 SFPLUTFP32", 0);
+        stage(&c, FT_TT_NVFP4_ISA_LUT, "nvisa_lutred", FT_TT_NVFP4_ISA_RED_LUT_SLOPE, "e2m1 SFPLUTFP32 (7x - 8)", 1);
+        stage(&c, FT_TT_NVFP4_ISA_FP8, "nvisa_fp8", FT_TT_NVFP4_ISA_RED_SUBNORMAL_FLUSH, "Fp8_e4m3 (256 bytes)", 0);
     }
     ft_tt_hardware_session_close(&c.session);
     return ft_tt_test_finish();

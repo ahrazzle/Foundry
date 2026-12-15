@@ -58,6 +58,8 @@ int ft_tt_nvfp4_isa_input(ft_tt_nvfp4_isa_set set, void *out)
 {
     unsigned char *b = out;
 
+    if (set == FT_TT_NVFP4_ISA_LUT)
+        set = FT_TT_NVFP4_ISA_CODES;
     if (set == FT_TT_NVFP4_ISA_NVFP4)
         return nvfp4_tiles(b);
     if (set == FT_TT_NVFP4_ISA_FP8) {
@@ -121,6 +123,16 @@ uint32_t ft_tt_nvfp4_isa_expect(ft_tt_nvfp4_isa_set set, const void *input, uint
         const int swap = red == FT_TT_NVFP4_ISA_RED_NIBBLE_ORDER;
         const uint32_t code = ((k & 1u) != (uint32_t)swap) ? (uint32_t)byte >> 4 : byte & 15u;
         const uint32_t exponent = tile[k / FACE_ROW] + (red == FT_TT_NVFP4_ISA_RED_EXPONENT_PLUS_1 ? 1u : 0u);
+
+        if (set == FT_TT_NVFP4_ISA_LUT) {
+            static const double e2m1[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+            /* the red: 7x - 8 in place of 8x - 8 on [1.5, 2) (codes 6, 7 and 14, 15) */
+            double m = red == FT_TT_NVFP4_ISA_RED_LUT_SLOPE && (code & 6u) == 6u ? 7.0 * (code & 7u) / 4.0 - 8.0
+                                                                                  : e2m1[code & 7u];
+
+            *gated = code != 8u;
+            return bits_of((code & 8u) ? -m : m, (code & 8u) != 0);
+        }
         double v = ldexp((code & 7u) / 4.0, (int)exponent - 127);
 
         *gated = tile[k / FACE_ROW] != 0u && tile[k / FACE_ROW] != 255u;
