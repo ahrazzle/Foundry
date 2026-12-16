@@ -99,6 +99,51 @@ int ft_nvfp4_pack_in_tiles(const uint8_t *codes, const uint8_t *scales, uint64_t
     return FT_NVFP4_OK;
 }
 
+int ft_nvfp4_pack_gguf_rows(const uint8_t *codes, const uint8_t *scales, uint64_t rows, uint64_t cols,
+                            const uint32_t *row_map, void *out)
+{
+    const uint64_t groups = cols / FT_NVFP4_GROUP_VALUES, blocks = cols / FT_NVFP4_GGUF_BLOCK_VALUES;
+    unsigned char *block = out;
+
+    if (!codes || !scales || !out || rows == 0 || cols == 0 || cols % FT_NVFP4_GGUF_BLOCK_VALUES)
+        return FT_NVFP4_EINVAL;
+    if (row_map)
+        for (uint64_t row = 0; row < rows; row++)
+            if (row_map[row] >= rows)
+                return FT_NVFP4_EINVAL;
+    for (uint64_t index = 0; index < rows * groups; index++)
+        if (!ft_nvfp4_scale_valid(scales[index]))
+            return FT_NVFP4_ESCALE;
+    for (uint64_t row = 0; row < rows; row++) {
+        const uint64_t source = row_map ? row_map[row] : row;
+
+        for (uint64_t b = 0; b < blocks; b++, block += FT_NVFP4_GGUF_BLOCK_BYTES)
+            for (uint32_t s = 0; s < 4u; s++) {
+                const uint64_t group = b * 4u + s;
+                /* the group's 16 codes: value i in byte i/2 of its 8, low nibble when i is even */
+                const uint8_t *packed = codes + source * (cols / 2u) + group * CODE_BYTES_PER_GROUP;
+
+                block[s] = scales[source * groups + group];
+                for (uint32_t j = 0; j < 8u; j++) {
+                    uint8_t low = (uint8_t)((j & 1u) ? packed[j / 2u] >> 4 : packed[j / 2u] & 15u);
+                    uint8_t high = (uint8_t)((j & 1u) ? packed[4u + j / 2u] >> 4 : packed[4u + j / 2u] & 15u);
+
+                    block[4u + s * 8u + j] = (uint8_t)(low | (high << 4));
+                }
+            }
+    }
+    return FT_NVFP4_OK;
+}
+
+float ft_nvfp4_gguf_value(const void *block, uint32_t index)
+{
+    const unsigned char *b = block;
+    const uint32_t s = (index / FT_NVFP4_GROUP_VALUES) & 3u, j = index % FT_NVFP4_GROUP_VALUES;
+    const uint8_t byte = b[4u + s * 8u + (j & 7u)];
+
+    return ft_nvfp4_e2m1_to_float((uint8_t)(j < 8u ? byte & 15u : byte >> 4)) * ft_e4m3_to_float(b[s]);
+}
+
 /** Code of datum `index` of a tile. */
 static uint8_t tile_code(const unsigned char *tile, uint32_t index)
 {

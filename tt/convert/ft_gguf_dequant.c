@@ -44,6 +44,10 @@ size_t ft_gguf_type_bytes(uint32_t ggml_type, uint64_t elements)
         if (elements % FT_GGML_Q8_0_BLOCK != 0)
             return 0;
         return (size_t)((elements / FT_GGML_Q8_0_BLOCK) * FT_GGML_Q8_0_BLOCK_BYTES);
+    case FT_GGML_TYPE_NVFP4:
+        if (elements % FT_GGML_NVFP4_BLOCK != 0)
+            return 0;
+        return (size_t)((elements / FT_GGML_NVFP4_BLOCK) * FT_GGML_NVFP4_BLOCK_BYTES);
     case FT_GGML_TYPE_Q2_K:
         block_bytes = FT_GGML_Q2_K_BLOCK_BYTES;
         break;

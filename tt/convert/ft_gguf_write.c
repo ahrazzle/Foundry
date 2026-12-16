@@ -141,7 +141,7 @@ static int build_table(ft_gguf_kv_buffer *table, const ft_gguf_write_tensor *ten
     for (uint32_t i = 0; i < tensor_count; i++) {
         const ft_gguf_write_tensor *t = &tensors[i];
 
-        if (!t->name || t->n_dims == 0u || t->n_dims > 4u || (!t->data && t->byte_count))
+        if (!t->name || t->n_dims == 0u || t->n_dims > 4u || (!t->data && !t->fill && t->byte_count))
             return FT_GGUF_WRITE_EINVAL;
         kv_append_string(table, t->name);
         kv_append_u32(table, t->n_dims);
@@ -162,8 +162,17 @@ static int write_tensor_data(FILE *out, const ft_gguf_write_tensor *tensors, uin
         const ft_gguf_write_tensor *t = &tensors[i];
         uint64_t padded = write_align_up(t->byte_count, alignment);
 
-        if (t->byte_count && write_bytes(out, t->data, (size_t)t->byte_count) != FT_GGUF_WRITE_OK)
+        if (!t->data && t->fill) {
+            long before = ftell(out);
+
+            if (before < 0 || t->fill(t->user, out) != 0 || ftell(out) - before != (long)t->byte_count) {
+                fprintf(stderr, "ft_gguf_write: '%s': the fill did not write its %llu bytes\n", t->name,
+                        (unsigned long long)t->byte_count);
+                return FT_GGUF_WRITE_EIO;
+            }
+        } else if (t->byte_count && write_bytes(out, t->data, (size_t)t->byte_count) != FT_GGUF_WRITE_OK) {
             return FT_GGUF_WRITE_EIO;
+        }
         if (write_zeros(out, padded - t->byte_count) != FT_GGUF_WRITE_OK)
             return FT_GGUF_WRITE_EIO;
     }

@@ -27,58 +27,13 @@
 #include "../ft_tt_tilize.h"
 #include "ft_mxfp8.h"
 #include "ft_nvfp4.h"
+#include "ft_tt_release_names.h"
 #include "ft_tt_weight_convert.h"
 
 #define TILE 32u
 #define BF16_TILE_BYTES 2048u
-#define NAME_BYTES 192
-/** A base name leaves room for the longest suffix (`_outer_scale_denominator`, `.scale`). */
-#define BASE_NAME_BYTES 128
-#define PREFIX "model.llm."
-
-/** A 2-D BF16 matmul weight: release suffix after `model.llm.layers.L.`, GGUF suffix, role. */
-typedef struct {
-    const char *release;
-    const char *gguf;
-    ft_tt_tensor_role role;
-} bf16_name;
-
-static const bf16_name LAYER_BF16[] = {
-    {"attn.wq_du.weight", "attn_q.weight", FT_TT_ROLE_ATTENTION},
-    {"attn.wk_dv.weight", "attn_k.weight", FT_TT_ROLE_ATTENTION},
-    {"attn.wv_dv.weight", "attn_v.weight", FT_TT_ROLE_ATTENTION},
-    {"attn.wo_ud.weight", "attn_output.weight", FT_TT_ROLE_ATTENTION},
-    {"attn.gate_attn.weight", "attn_gate.weight", FT_TT_ROLE_PROJECTION},
-    {"attn.wr_du.weight", "attn_rel.weight", FT_TT_ROLE_PROJECTION},
-    {"attn.attn_sink_proj.weight", "attn_sink_proj.weight", FT_TT_ROLE_PROJECTION},
-    {"attn.k_sconv.weight_proj", "attn_k_conv_proj.weight", FT_TT_ROLE_PROJECTION},
-    {"attn.v_sconv.weight_proj", "attn_v_conv_proj.weight", FT_TT_ROLE_PROJECTION},
-    {"mlp.gate.weight", "ffn_gate_inp.weight", FT_TT_ROLE_ROUTER},
-    {"controllers.attn.down_weight", "loop_q_ctrl_down.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.attn.forget_weight", "loop_q_ctrl_forget.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.attn.gain_weight", "loop_q_ctrl_gain.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.k.down_weight", "loop_k_ctrl_down.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.k.forget_weight", "loop_k_ctrl_forget.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.k.gain_weight", "loop_k_ctrl_gain.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.v.down_weight", "loop_v_ctrl_down.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.v.forget_weight", "loop_v_ctrl_forget.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.v.gain_weight", "loop_v_ctrl_gain.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.mlp.down_weight", "loop_ffn_ctrl_down.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.mlp.forget_weight", "loop_ffn_ctrl_forget.weight", FT_TT_ROLE_PROJECTION},
-    {"controllers.mlp.gain_weight", "loop_ffn_ctrl_gain.weight", FT_TT_ROLE_PROJECTION},
-};
-
-#define LAYER_BF16_COUNT (sizeof(LAYER_BF16) / sizeof(LAYER_BF16[0]))
-
-/** One routed-expert tensor of the release (w13 or w2 of one layer). */
-typedef struct {
-    const uint8_t *w, *scale;
-    const float *amax;
-    float denominator;
-    uint64_t experts, rows, cols; /* rows = N (out), cols = K (in), logical */
-    int nvfp4, w13;
-    char gguf[BASE_NAME_BYTES];
-} expert_tensor;
+#define NAME_BYTES FT_TT_RELEASE_NAME_BYTES
+#define PREFIX FT_TT_RELEASE_PREFIX
 
 /* ---------- the streaming writer ---------- */
 
@@ -163,97 +118,13 @@ static int writer_finish(writer *w, ft_tt_release_report *report)
     return FT_TT_RELEASE_OK;
 }
 
-/** Drop the pages of a consumed mmap range (whole pages inside it only). */
-static void release_pages(const void *data, uint64_t bytes)
-{
-    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t begin = ((uintptr_t)data + page - 1u) / page * page;
-    uintptr_t end = ((uintptr_t)data + (uintptr_t)bytes) / page * page;
-
-    if (end > begin)
-        madvise((void *)begin, (size_t)(end - begin), MADV_DONTNEED);
-}
-
-/* ---------- reading the release ---------- */
-
-/** Fill `t` for layer L, kind 0 (w13) / 1 (w2). Returns 1 found, 0 absent, or a negative status. */
-static int find_expert_tensor(fs_file *f, uint32_t layer, int w2, expert_tensor *t)
-{
-    char wn[BASE_NAME_BYTES], sn[NAME_BYTES], an[NAME_BYTES], dn[NAME_BYTES];
-    fs_tensor_info *info;
-
-    snprintf(wn, sizeof wn, PREFIX "layers.%u.mlp.experts.%s_weight", layer, w2 ? "w2" : "w13");
-    snprintf(sn, sizeof sn, "%s_scale", wn);
-    snprintf(an, sizeof an, "%s_amax", wn);
-    snprintf(dn, sizeof dn, "%s_outer_scale_denominator", wn);
-    info = fs_get_info(f, wn);
-    if (!info)
-        return 0;
-    memset(t, 0, sizeof(*t));
-    t->nvfp4 = fs_has_tensor(f, an);
-    t->w13 = !w2;
-    if (info->ndim != 3) {
-        fs_free_info(info);
-        return FT_TT_RELEASE_EFORMAT;
-    }
-    t->experts = (uint64_t)info->shape[0];
-    t->rows = (uint64_t)info->shape[1];
-    t->cols = (uint64_t)info->shape[2] * (t->nvfp4 ? 2u : 1u);
-    fs_free_info(info);
-    t->w = fs_get_data(f, wn);
-    t->scale = fs_get_data(f, sn);
-    if (t->nvfp4) {
-        const float *denominator = fs_get_data(f, dn);
-
-        t->amax = fs_get_data(f, an);
-        if (!denominator || !t->amax)
-            return FT_TT_RELEASE_EFORMAT;
-        t->denominator = denominator[0];
-    }
-    if (!t->w || !t->scale || t->rows % TILE || t->cols % TILE || (t->w13 && t->rows % 2u))
-        return FT_TT_RELEASE_EFORMAT;
-    snprintf(t->gguf, sizeof t->gguf, "blk.%u.ffn_%s_exps.weight", layer, w2 ? "down" : "gate_up");
-    return 1;
-}
-
-/** Row map of a w13 de-interleave (gate = even source rows first), or identity. */
-static uint32_t *make_row_map(const expert_tensor *t)
-{
-    uint32_t *map = malloc((size_t)t->rows * sizeof(uint32_t));
-
-    if (!map)
-        return NULL;
-    for (uint64_t r = 0; r < t->rows; r++)
-        map[r] = (uint32_t)(!t->w13 ? r : (r < t->rows / 2u ? 2u * r : 2u * (r - t->rows / 2u) + 1u));
-    return map;
-}
-
-/** Per-expert source strides (bytes): codes / values, scales. */
-static uint64_t expert_w_bytes(const expert_tensor *t)
-{
-    return t->rows * (t->nvfp4 ? t->cols / 2u : t->cols);
-}
-
-static uint64_t expert_scale_bytes(const expert_tensor *t)
-{
-    return t->rows * (t->cols / (t->nvfp4 ? FT_NVFP4_GROUP_VALUES : FT_MXFP8_GROUP_VALUES));
-}
-
-/** T = amax / denominator in fp32, as the release defines it. */
-static float expert_t(const expert_tensor *t, uint64_t e)
-{
-    volatile float value = t->amax[e] / t->denominator;
-
-    return value;
-}
-
 /* ---------- writing one tensor class ---------- */
 
-static int write_expert_tensor(writer *w, const expert_tensor *t, ft_tt_release_report *report)
+static int write_expert_tensor(writer *w, const ft_tt_release_experts *t, ft_tt_release_report *report)
 {
     uint64_t tiles = (t->rows / TILE) * (t->cols / TILE);
     uint64_t dims[4] = {t->cols, t->rows, t->experts, 1};
-    uint32_t *map = make_row_map(t);
+    uint32_t *map = ft_tt_release_row_map(t);
     size_t tile_bytes = t->nvfp4 ? FT_NVFP4_TILE_BYTES : FT_MXFP8_TILE_DATA_BYTES + FT_MXFP8_TILE_SCALE_BYTES;
     unsigned char *buffer = malloc((size_t)tiles * tile_bytes);
     ft_tt_artifact_entry *e;
@@ -267,7 +138,7 @@ static int write_expert_tensor(writer *w, const expert_tensor *t, ft_tt_release_
     if (!e)
         goto done;
     for (uint64_t x = 0; x < t->experts; x++) {
-        const uint8_t *wx = t->w + x * expert_w_bytes(t), *sx = t->scale + x * expert_scale_bytes(t);
+        const uint8_t *wx = t->w + x * ft_tt_release_expert_w_bytes(t), *sx = t->scale + x * ft_tt_release_expert_scale_bytes(t);
 
         rc = t->nvfp4 ? ft_nvfp4_pack_in_tiles(wx, sx, t->rows, t->cols, map, buffer)
                       : ft_mxfp8_pack_in_tiles(wx, sx, t->rows, t->cols, map, buffer,
@@ -291,8 +162,8 @@ static int write_expert_tensor(writer *w, const expert_tensor *t, ft_tt_release_
         }
         if (rc != FT_TT_RELEASE_OK)
             goto done;
-        release_pages(wx, expert_w_bytes(t));
-        release_pages(sx, expert_scale_bytes(t));
+        ft_tt_release_drop_pages(wx, ft_tt_release_expert_w_bytes(t));
+        ft_tt_release_drop_pages(sx, ft_tt_release_expert_scale_bytes(t));
     }
     rc = writer_end_entry(w, e);
     if (t->nvfp4)
@@ -305,19 +176,19 @@ done:
     return rc;
 }
 
-static int write_t_table(writer *w, const expert_tensor *t)
+static int write_t_table(writer *w, const ft_tt_release_experts *t)
 {
     char name[NAME_BYTES];
     uint64_t dims[4] = {t->experts, 1, 1, 1};
     ft_tt_artifact_entry *e;
     int rc;
 
-    snprintf(name, sizeof name, "%.*s.scale", (int)(strlen(t->gguf) - strlen(".weight")), t->gguf);
+    ft_tt_release_t_name(t, name, sizeof name);
     e = writer_begin_entry(w, name, FT_TT_FORMAT_FP32, FT_TT_ROLE_UNKNOWN, FT_TT_LAYOUT_SOURCE, 1, dims, 0, 0);
     if (!e)
         return FT_TT_RELEASE_ENOMEM;
     for (uint64_t x = 0; x < t->experts; x++) {
-        float value = expert_t(t, x);
+        float value = ft_tt_release_expert_t(t, x);
 
         rc = writer_bytes(w, &value, sizeof(value));
         if (rc != FT_TT_RELEASE_OK)
@@ -364,7 +235,7 @@ static int write_bf16_tensor(writer *w, fs_file *f, const char *release, const c
             bf16_nmajor_tile(src, n_rows, k_cols, kt, nt, tile);
             rc = writer_bytes(w, tile, sizeof(tile));
         }
-    release_pages(src, n_rows * k_cols * 2u);
+    ft_tt_release_drop_pages(src, n_rows * k_cols * 2u);
     if (rc == FT_TT_RELEASE_OK)
         rc = writer_end_entry(w, e);
     report->bf16_tensors++;
@@ -378,18 +249,18 @@ static int convert_layer(writer *w, fs_file *f, uint32_t layer, ft_tt_release_re
     char release[NAME_BYTES], gguf[NAME_BYTES];
     int rc;
 
-    for (size_t i = 0; i < LAYER_BF16_COUNT; i++) {
-        snprintf(release, sizeof release, PREFIX "layers.%u.%s", layer, LAYER_BF16[i].release);
-        snprintf(gguf, sizeof gguf, "blk.%u.%s", layer, LAYER_BF16[i].gguf);
+    for (size_t i = 0; i < FT_TT_RELEASE_LAYER_BF16_COUNT; i++) {
+        snprintf(release, sizeof release, PREFIX "layers.%u.%s", layer, FT_TT_RELEASE_LAYER_BF16[i].release);
+        snprintf(gguf, sizeof gguf, "blk.%u.%s", layer, FT_TT_RELEASE_LAYER_BF16[i].gguf);
         if (!fs_has_tensor(f, release))
             continue; /* global-only / loop-only tensors */
-        rc = write_bf16_tensor(w, f, release, gguf, LAYER_BF16[i].role, report);
+        rc = write_bf16_tensor(w, f, release, gguf, FT_TT_RELEASE_LAYER_BF16[i].role, report);
         if (rc != FT_TT_RELEASE_OK)
             return rc;
     }
     for (int kind = 0; kind < 2; kind++) {
-        expert_tensor t;
-        int found = find_expert_tensor(f, layer, kind, &t);
+        ft_tt_release_experts t;
+        int found = ft_tt_release_find_experts(f, layer, kind, &t);
 
         if (found <= 0) {
             fprintf(stderr, "ft_tt_release: layer %u %s experts %s\n", layer, kind ? "w2" : "w13",
@@ -470,10 +341,10 @@ static uint32_t float_bits(float value)
 }
 
 /** The release value of expert x, logical row `row` (after the row map), column `col`, as fp32 bits. */
-static uint32_t release_value_bits(const definition_tables *d, const expert_tensor *t, uint64_t x, uint64_t src_row,
+static uint32_t release_value_bits(const definition_tables *d, const ft_tt_release_experts *t, uint64_t x, uint64_t src_row,
                                    uint64_t col)
 {
-    const uint8_t *w = t->w + x * expert_w_bytes(t), *s = t->scale + x * expert_scale_bytes(t);
+    const uint8_t *w = t->w + x * ft_tt_release_expert_w_bytes(t), *s = t->scale + x * ft_tt_release_expert_scale_bytes(t);
     double value;
     int negative;
 
@@ -492,7 +363,7 @@ static uint32_t release_value_bits(const definition_tables *d, const expert_tens
     return float_bits(value == 0.0 && negative ? -0.0f : (float)value);
 }
 
-static void verify_experts(const definition_tables *d, const expert_tensor *t, const ft_tt_artifact_entry *e,
+static void verify_experts(const definition_tables *d, const ft_tt_release_experts *t, const ft_tt_artifact_entry *e,
                            const unsigned char *base, ft_tt_release_report *report)
 {
     uint64_t kt_n = t->cols / TILE, nt_n = t->rows / TILE, tiles = kt_n * nt_n;
@@ -529,12 +400,12 @@ static void verify_experts(const definition_tables *d, const expert_tensor *t, c
                         report->values_checked++;
                     }
                 }
-        release_pages(t->w + x * expert_w_bytes(t), expert_w_bytes(t));
-        release_pages(t->scale + x * expert_scale_bytes(t), expert_scale_bytes(t));
+        ft_tt_release_drop_pages(t->w + x * ft_tt_release_expert_w_bytes(t), ft_tt_release_expert_w_bytes(t));
+        ft_tt_release_drop_pages(t->scale + x * ft_tt_release_expert_scale_bytes(t), ft_tt_release_expert_scale_bytes(t));
     }
 }
 
-static void verify_t_table(const expert_tensor *t, const ft_tt_artifact_entry *e, const unsigned char *base,
+static void verify_t_table(const ft_tt_release_experts *t, const ft_tt_artifact_entry *e, const unsigned char *base,
                            ft_tt_release_report *report)
 {
     if (e->format != FT_TT_FORMAT_FP32 || e->dims[0] != t->experts || e->byte_count != t->experts * 4u) {
@@ -545,7 +416,7 @@ static void verify_t_table(const expert_tensor *t, const ft_tt_artifact_entry *e
         float got;
 
         memcpy(&got, base + e->data_offset + x * 4u, sizeof(got));
-        report->t_mismatches += float_bits(got) != float_bits(expert_t(t, x));
+        report->t_mismatches += float_bits(got) != float_bits(ft_tt_release_expert_t(t, x));
     }
 }
 
@@ -582,7 +453,7 @@ static void verify_bf16(fs_file *f, const char *release, const ft_tt_artifact_en
                     report->values_checked++;
                 }
         }
-    release_pages(src, n_rows * k_cols * 2u);
+    ft_tt_release_drop_pages(src, n_rows * k_cols * 2u);
 }
 
 /** Find a directory entry by name. */
@@ -602,11 +473,11 @@ static int verify_layer(const definition_tables *d, fs_file *f, const ft_tt_arti
 {
     char release[NAME_BYTES], gguf[NAME_BYTES];
 
-    for (size_t i = 0; i < LAYER_BF16_COUNT; i++) {
+    for (size_t i = 0; i < FT_TT_RELEASE_LAYER_BF16_COUNT; i++) {
         const ft_tt_artifact_entry *e;
 
-        snprintf(release, sizeof release, PREFIX "layers.%u.%s", layer, LAYER_BF16[i].release);
-        snprintf(gguf, sizeof gguf, "blk.%u.%s", layer, LAYER_BF16[i].gguf);
+        snprintf(release, sizeof release, PREFIX "layers.%u.%s", layer, FT_TT_RELEASE_LAYER_BF16[i].release);
+        snprintf(gguf, sizeof gguf, "blk.%u.%s", layer, FT_TT_RELEASE_LAYER_BF16[i].gguf);
         if (!fs_has_tensor(f, release))
             continue;
         e = find_entry(h, base, gguf);
@@ -618,11 +489,11 @@ static int verify_layer(const definition_tables *d, fs_file *f, const ft_tt_arti
         report->bf16_tensors++;
     }
     for (int kind = 0; kind < 2; kind++) {
-        expert_tensor t;
+        ft_tt_release_experts t;
         const ft_tt_artifact_entry *e;
         char scale_name[NAME_BYTES];
 
-        if (find_expert_tensor(f, layer, kind, &t) <= 0)
+        if (ft_tt_release_find_experts(f, layer, kind, &t) <= 0)
             return FT_TT_RELEASE_EFORMAT;
         e = find_entry(h, base, t.gguf);
         if (!e) {
@@ -633,7 +504,7 @@ static int verify_layer(const definition_tables *d, fs_file *f, const ft_tt_arti
         *(t.nvfp4 ? &report->nvfp4_tensors : &report->mxfp8_tensors) += 1;
         if (!t.nvfp4)
             continue;
-        snprintf(scale_name, sizeof scale_name, "%.*s.scale", (int)(strlen(t.gguf) - strlen(".weight")), t.gguf);
+        ft_tt_release_t_name(&t, scale_name, sizeof scale_name);
         e = find_entry(h, base, scale_name);
         if (!e)
             report->t_mismatches++;

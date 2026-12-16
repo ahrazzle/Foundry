@@ -42,7 +42,10 @@ enum {
     FT_GGML_TYPE_Q4_K = 12,
     FT_GGML_TYPE_Q5_K = 13,
     FT_GGML_TYPE_Q6_K = 14,
-    FT_GGML_TYPE_BF16 = 30
+    FT_GGML_TYPE_BF16 = 30,
+    /** Sized, not decoded: 64 values a 36-byte block (4 e4m3 group scales, then 32 code bytes;
+     *  ft_nvfp4.h). Its per-tensor second-level scale is a separate `.scale` tensor. */
+    FT_GGML_TYPE_NVFP4 = 40
 };
 
 /** Status codes returned by the reader. */

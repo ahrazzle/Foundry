@@ -35,6 +35,11 @@
  * shared exponent q + 134 (unit 2^(q+1)), low = BFP2_B datum I & 1 under q + 127 (unit 2^q),
  * both carrying the code's sign. high + low == the value exactly, also for -0 (code 0x8).
  *
+ * GGUF ROWS (GGML type 40, the release-exact GGUF the CPU oracle reads): a row of `cols` values is
+ * cols/64 blocks of 36 bytes. Block b holds groups 4b..4b+3: first their 4 e4m3 scale bytes S
+ * unchanged, then 8 bytes a group, byte j of group g = code j (low nibble) | code j+8 (high
+ * nibble) of that group. Same values, same T factored out; ft_nvfp4_pack_gguf_rows() writes it.
+ *
  * REFUSED: a NaN scale (0x7f, 0xff) and a negative scale (bit 7 set). NVFP4 scales are
  * positive and finite; a checkpoint holding anything else is not NVFP4 as defined here.
  *
@@ -113,6 +118,23 @@ int ft_nvfp4_expand_tiles(const void *tiles, size_t tile_count, uint16_t *bf16_o
  * @return FT_NVFP4_OK, FT_NVFP4_EINVAL, or FT_NVFP4_ESCALE
  */
 int ft_nvfp4_split_tiles(const void *tiles, size_t tile_count, void *high_out, void *low_out);
+
+/** Bytes of one GGUF NVFP4 block (64 values) and its value count. */
+#define FT_NVFP4_GGUF_BLOCK_BYTES 36u
+#define FT_NVFP4_GGUF_BLOCK_VALUES 64u
+
+/**
+ * Pack one matrix into GGUF NVFP4 rows (see the header), row r taking source row row_map[r]
+ * (NULL = identity): out = rows x (cols/64) x 36 bytes. Same arguments and refusals as
+ * ft_nvfp4_pack_in_tiles(), but rows need not be whole tiles and cols must be a multiple of 64.
+ *
+ * Thread-safe: yes    Reentrant: yes    Signal-safe: yes
+ */
+int ft_nvfp4_pack_gguf_rows(const uint8_t *codes, const uint8_t *scales, uint64_t rows, uint64_t cols,
+                            const uint32_t *row_map, void *out);
+
+/** Value `index` (0..63) of one GGUF NVFP4 block, as fp32 (T out). */
+float ft_nvfp4_gguf_value(const void *block, uint32_t index);
 
 /** Value at tile row `row`, column `col` (0..31) of one NVFP4_IN tile, as fp32 (T out). */
 float ft_nvfp4_tile_value(const void *tile, uint32_t row, uint32_t col);

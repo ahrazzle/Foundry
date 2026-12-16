@@ -134,9 +134,16 @@ NVFP4_SOURCES := $(CONVERT)/ft_bfp.c $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c
 NVFP4_TARGET  := $(BUILD)/test_nvfp4
 
 # Release safetensors -> FTTW v4 (plan 3.2); safetensors.c builds with its own flags.
-RELEASE_SOURCES := $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c $(CONVERT)/ft_tt_release_convert.c $(TT)/ft_tt_tilize.c \
-                   test_release_convert.c
+RELEASE_CORE    := $(CONVERT)/ft_nvfp4.c $(CONVERT)/ft_mxfp8.c $(CONVERT)/ft_tt_release_convert.c \
+                   $(CONVERT)/ft_tt_release_names.c $(TT)/ft_tt_tilize.c
+RELEASE_SOURCES := $(RELEASE_CORE) test_release_convert.c
 RELEASE_TARGET  := $(BUILD)/test_release_convert
+
+# Release-exact GGUF + the artifact's metadata GGUF (plan 3.3).
+RELEASE_GGUF_SOURCES := $(RELEASE_CORE) $(CONVERT)/ft_tt_release_gguf.c $(CONVERT)/ft_gguf_map.c \
+                        $(CONVERT)/ft_gguf_dequant.c $(CONVERT)/ft_gguf_write.c $(CONVERT)/ft_float_convert.c \
+                        test_release_gguf.c
+RELEASE_GGUF_TARGET  := $(BUILD)/test_release_gguf
 
 .PHONY: all check red clean bfp-reference bench format-map splice ingottt
 
@@ -146,7 +153,7 @@ bench: | $(BUILD)
 	./$(BUILD)/bench_bfp_unpack
 
 all: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET)
+     $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET) $(RELEASE_GGUF_TARGET)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -192,13 +199,16 @@ $(BUILD)/safetensors.o: $(TT)/../safetensors/safetensors.c | $(BUILD)
 $(RELEASE_TARGET): $(RELEASE_SOURCES) $(BUILD)/safetensors.o | $(BUILD)
 	$(CC) $(CFLAGS) $(RELEASE_SOURCES) $(BUILD)/safetensors.o -o $@ $(LDLIBS)
 
+$(RELEASE_GGUF_TARGET): $(RELEASE_GGUF_SOURCES) $(BUILD)/safetensors.o | $(BUILD)
+	$(CC) $(CFLAGS) $(RELEASE_GGUF_SOURCES) $(BUILD)/safetensors.o -o $@ $(LDLIBS)
+
 # Only the format-map pieces: a small build for a small disk.
 format-map: $(FORMAT_MAP_TARGET) $(ROUTE_TARGET)
 	./$(FORMAT_MAP_TARGET)
 	./$(ROUTE_TARGET)
 
 check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) \
-       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET)
+       $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET) $(RELEASE_GGUF_TARGET)
 	./$(BFP_TARGET)
 	./$(BFP6_TARGET)
 	./$(SPLIT_TARGET)
@@ -211,10 +221,11 @@ check: $(BFP_TARGET) $(BFP6_TARGET) $(SPLIT_TARGET) $(CONVERT_TARGET) $(MOE_TARG
 	./$(INGOTTT_TARGET)
 	./$(NVFP4_TARGET)
 	./$(RELEASE_TARGET)
+	./$(RELEASE_GGUF_TARGET)
 
 # Full rebuild, then run. Use this for every red/green pass.
 red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMAT_MAP_TARGET) $(SPLICE_TARGET) \
-     $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET)
+     $(ROUTE_TARGET) $(INGOTTT_TARGET) $(NVFP4_TARGET) $(RELEASE_TARGET) $(RELEASE_GGUF_TARGET)
 	-./$(BFP_TARGET)
 	-./$(CONVERT_TARGET)
 	-./$(MOE_TARGET)
@@ -225,6 +236,7 @@ red: clean $(BFP_TARGET) $(CONVERT_TARGET) $(MOE_TARGET) $(CACHE_TARGET) $(FORMA
 	-./$(INGOTTT_TARGET)
 	-./$(NVFP4_TARGET)
 	-./$(RELEASE_TARGET)
+	-./$(RELEASE_GGUF_TARGET)
 
 # Only the IngotTT pieces.
 ingottt: $(INGOTTT_TARGET)
