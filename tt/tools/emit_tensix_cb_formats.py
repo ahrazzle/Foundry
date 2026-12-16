@@ -13,7 +13,8 @@ Format codes are the hardware data-format codes from the public ISA documentatio
 (tt-isa-documentation, data-format and tile pages); everything else is Foundry-defined.
 
 Status: Complete for the formats modelled (Float32, Float16, Tf32, Float16_b, Bfp8_b, Bfp4_b,
-Bfp2_b).
+Bfp2_b, Fp8_e4m3). Fp8_e4m3 (1 B a datum, no block exponent) is FP8 in and FP8 out of the
+unpacker (the ISA's format-conversion table: In = Out = FP8, SrcA holds it as FP16).
 Issues: None
 Todo: None
 """
@@ -28,9 +29,9 @@ MAILBOX_HEADER_RELATIVE_PATH = "../ft_tt_mailbox.h"
 CB_COUNT_PATTERN = re.compile(r"^\s*#\s*define\s+FT_TT_NUM_CIRCULAR_BUFFERS\s+(\d+)u?\b", re.M)
 
 FORMAT_CODES = {"Float32": 0, "Float16": 1, "Tf32": 4, "Float16_b": 5, "Bfp8_b": 6, "Bfp4_b": 7,
-                "Bfp2_b": 15}
+                "Bfp2_b": 15, "Fp8_e4m3": 26}
 INVALID_FORMAT_CODE = 0xFF
-BYTES_PER_ELEMENT = {"Float32": 4, "Tf32": 4, "Float16": 2, "Float16_b": 2}
+BYTES_PER_ELEMENT = {"Float32": 4, "Tf32": 4, "Float16": 2, "Float16_b": 2, "Fp8_e4m3": 1}
 MANTISSA_BITS = {"Bfp8_b": 8, "Bfp4_b": 4, "Bfp2_b": 2}
 B_EXPONENT_FAMILY = {"Float16_b", "Bfp8_b", "Bfp4_b", "Bfp2_b"}
 THIRTY_TWO_BIT_FORMATS = {"Float32", "Int32"}

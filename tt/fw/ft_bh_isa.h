@@ -476,6 +476,21 @@ extern volatile uint32_t __instrn_buffer[];
 #define FT_BH_PUSH_SFPLOAD(lreg, instr_mod, addr_mode, dest_addr)                                \
     FT_BH_PUSH(FT_BH_ENC_SFPLOAD(lreg, instr_mod, addr_mode, dest_addr))
 
+/* SFPSTORE.md (BH page), Bits32 SFPSTORE_BH: SFPLOAD's fields at the same places. lreg: VD at 23:20;
+ * instr_mod: Mod0 at 19:16; addr_mode: AddrMod at 15:13; dest_addr: Imm10 at 9:0. */
+#define FT_BH_ENC_SFPSTORE(lreg, instr_mod, addr_mode, dest_addr)                                \
+    FT_BH_ENC(0x72u, ((lreg) << 20) + ((instr_mod) << 16) + ((addr_mode) << 13)                \
+                         + ((dest_addr) << 0))
+#define FT_BH_TTINSN_SFPSTORE(lreg, instr_mod, addr_mode, dest_addr)                             \
+    FT_BH_TTINSN(FT_BH_ENC_SFPSTORE(lreg, instr_mod, addr_mode, dest_addr))
+
+/* SFPLUTFP32.md (BH page), Bits32 SFPLUTFP32_BH. lreg_dest: VD at 7:4; instr_mod: Mod1 at 3:0 and
+ * again at 19:16 (Mod1Mirror). Reads LReg 0-6 (coefficients) and LReg 3 (the input). */
+#define FT_BH_ENC_SFPLUTFP32(lreg_dest, instr_mod)                                               \
+    FT_BH_ENC(0x95u, ((instr_mod) << 16) + ((lreg_dest) << 4) + ((instr_mod) << 0))
+#define FT_BH_TTINSN_SFPLUTFP32(lreg_dest, instr_mod)                                            \
+    FT_BH_TTINSN(FT_BH_ENC_SFPLUTFP32(lreg_dest, instr_mod))
+
 /* SFPLOADMACRO.md (BH page), Bits32 SFPLOADMACRO_BH. lreg: MacroIndex<<2 | VDLo at 23:20;
  * instr_mod: Mod0 at 19:16; addr_mode: AddrMod at 15:13 (WH: 2 bits at 15:14); dest_addr:
  * Imm9<<1 | VDHi at 9:0. */
