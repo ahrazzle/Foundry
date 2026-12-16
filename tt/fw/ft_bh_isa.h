@@ -491,6 +491,29 @@ extern volatile uint32_t __instrn_buffer[];
 #define FT_BH_TTINSN_SFPLUTFP32(lreg_dest, instr_mod)                                            \
     FT_BH_TTINSN(FT_BH_ENC_SFPLUTFP32(lreg_dest, instr_mod))
 
+/* SFPSHFT.md (BH page), Bits32 SFPSHFT. imm12: Imm12 (signed, & 0xfff) at 23:12; lreg_c: VC at 11:8;
+ * lreg_dest: VD at 7:4 (also the shifted operand); instr_mod: Mod1 at 3:0. */
+#define FT_BH_ENC_SFPSHFT(imm12, lreg_c, lreg_dest, instr_mod)                                   \
+    FT_BH_ENC(0x7Au, (((imm12) & 0xFFFu) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4)         \
+                         + ((instr_mod) << 0))
+#define FT_BH_TTINSN_SFPSHFT(imm12, lreg_c, lreg_dest, instr_mod)                                \
+    FT_BH_TTINSN(FT_BH_ENC_SFPSHFT(imm12, lreg_c, lreg_dest, instr_mod))
+
+/* SFPDIVP2.md (BH page defers to WH, identical), Bits32 SFPDIVP2. imm8: Imm8 at 19:12; lreg_c: VC at
+ * 11:8; lreg_dest: VD at 7:4; instr_mod: Mod1 at 3:0. */
+#define FT_BH_ENC_SFPDIVP2(imm8, lreg_c, lreg_dest, instr_mod)                                   \
+    FT_BH_ENC(0x76u, ((imm8) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) + ((instr_mod) << 0))
+#define FT_BH_TTINSN_SFPDIVP2(imm8, lreg_c, lreg_dest, instr_mod)                                \
+    FT_BH_TTINSN(FT_BH_ENC_SFPDIVP2(imm8, lreg_c, lreg_dest, instr_mod))
+
+/* SFPMUL.md (BH page), Bits32 SFPMUL. lreg_a: VA at 19:16; lreg_b: VB at 15:12; lreg_c: VC at 11:8
+ * (9 = the zero LReg); lreg_dest: VD at 7:4; instr_mod: Mod1 at 3:0. */
+#define FT_BH_ENC_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod)                           \
+    FT_BH_ENC(0x86u, ((lreg_a) << 16) + ((lreg_b) << 12) + ((lreg_c) << 8) + ((lreg_dest) << 4) \
+                         + ((instr_mod) << 0))
+#define FT_BH_TTINSN_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod)                        \
+    FT_BH_TTINSN(FT_BH_ENC_SFPMUL(lreg_a, lreg_b, lreg_c, lreg_dest, instr_mod))
+
 /* SFPLOADMACRO.md (BH page), Bits32 SFPLOADMACRO_BH. lreg: MacroIndex<<2 | VDLo at 23:20;
  * instr_mod: Mod0 at 19:16; addr_mode: AddrMod at 15:13 (WH: 2 bits at 15:14); dest_addr:
  * Imm9<<1 | VDHi at 9:0. */

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+# nvfp4_decode_f32.cbtable
+#   NVFP4 decode route R1 (Inkling p150 plan 0.3; kernels/nvfp4_decode_compute.c): the codes tile (cb 1) and
+#   the scale tile (cb 2) the reader builds from one NVFP4_IN tile, both BFP4_B; the decoded tile packed
+#   Float32 (cb 16) from an fp32 Dst: the diagnostic that places the e2m1 -0 (the bench's fp32 stage).
+
+math_fidelity  4
+approx         0
+dst_accum_mode 1
+
+cb  1  Bfp4_b    32 32 16 4
+cb  2  Bfp4_b    32 32 16 4
+cb 16  Float32   32 32 16 4
